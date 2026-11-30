@@ -7,6 +7,7 @@ import { rehypeHighlights } from '../services/reviewHighlights'
 import type { MarkdownChange } from '../services/llmApi'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
+import { remarkDollarDisplayMath } from '../services/displayMath'
 import 'katex/dist/katex.min.css'
 import { getOcrAssetUrl, type OcrPage } from '../services/ocrApi'
 import type { UploadStatus } from './UploadControl'
@@ -175,7 +176,7 @@ export function DocumentViewer({ file, status, pages, totalPages, documentName, 
     }
     return <article className="markdown-page" data-page-number={page.page_number} key={page.page_number}>
       <div className="markdown-page-label">TRANG {page.page_number}</div>
-      <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={rehypePlugins} urlTransform={resolveMarkdownUrl}>{page.markdown}</ReactMarkdown>
+      <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath, remarkDollarDisplayMath]} rehypePlugins={rehypePlugins} urlTransform={resolveMarkdownUrl}>{page.markdown}</ReactMarkdown>
     </article>
   }
 

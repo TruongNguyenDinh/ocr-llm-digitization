@@ -7,6 +7,7 @@ import rehypeRaw from 'rehype-raw'
 import rehypeSanitize from 'rehype-sanitize'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
+import { remarkDollarDisplayMath } from '../services/displayMath'
 import 'katex/dist/katex.min.css'
 import { FormulaEditor } from './FormulaEditor'
 import { findFormulas } from '../services/formulas'
@@ -722,7 +723,7 @@ function ReviewModalContent({ open, review, documentName, isSaving, externalErro
                     <PageEditor pageId={page.page_id} side="llm" value={pageTexts[page.page_id].llm} ranges={logByPage(page.page_id, 'llm')} pendingFormula={pendingFormula} updateText={updateText} onPending={onPending} onScroll={editorScroll} />
                   ) : <MarkdownPreviewBoundary key={page.page_id}
                     pageId={page.page_id} markdown={preview?.llm_markdown ?? ''}>
-                    <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeRaw, rehypeSanitize, rehypeHighlights(preview?.llm_changes ?? [], preview?.llm_manual_changes ?? []), rehypeKatex]}
+                    <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath, remarkDollarDisplayMath]} rehypePlugins={[rehypeRaw, rehypeSanitize, rehypeHighlights(preview?.llm_changes ?? [], preview?.llm_manual_changes ?? []), rehypeKatex]}
                       urlTransform={(url) => resolveMarkdownUrl(url, documentName)}>{preview?.llm_markdown ?? ''}</ReactMarkdown>
                   </MarkdownPreviewBoundary>}
                 </article>

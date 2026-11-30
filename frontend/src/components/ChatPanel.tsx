@@ -3,6 +3,7 @@ import ReactMarkdown from 'react-markdown'
 import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
+import { remarkDollarDisplayMath } from '../services/displayMath'
 import 'katex/dist/katex.min.css'
 import type { LibrarySearchHit } from '../services/llmApi'
 import { hasAICommand, parseAICommand, suggestsAICommand } from '../services/searchCommands'
@@ -220,10 +221,10 @@ export function ChatPanel({ document, globalMessages = [], globalBusy = false, g
       Bật trò chuyện
     </button>}
     <div className="chat-messages" ref={messagesContainer} role="log" aria-live="polite">
-      {greeting && <article className="chat-message chat-assistant"><strong>Trợ Lý</strong><ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>{greeting}</ReactMarkdown></article>}
+      {greeting && <article className="chat-message chat-assistant"><strong>Trợ Lý</strong><ReactMarkdown remarkPlugins={[remarkGfm, remarkMath, remarkDollarDisplayMath]} rehypePlugins={[rehypeKatex]}>{greeting}</ReactMarkdown></article>}
       {globalMessages.map((message, index) => <article key={`global-${index}`} className={`chat-message chat-${message.role}`}>
         <strong>{message.role === 'user' ? 'Bạn' : 'Trợ Lý'}</strong>
-        <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>{message.content}</ReactMarkdown>
+        <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath, remarkDollarDisplayMath]} rehypePlugins={[rehypeKatex]}>{message.content}</ReactMarkdown>
         {message.results?.length ? <div className="global-search-results" aria-label="Tài liệu tìm được">
           {message.results.map(hit => <a key={hit.document_id} href={`?document=${encodeURIComponent(hit.document_id)}`} className="global-document-link" onClick={event => handleCitationClick(event, hit)}>
             <span aria-hidden="true">▤</span><span>{hit.document_name}</span><span aria-hidden="true">↗</span>
@@ -235,7 +236,7 @@ export function ChatPanel({ document, globalMessages = [], globalBusy = false, g
       </article>)}
       {messages.map((message, index) => <article key={index} className={`chat-message chat-${message.role}`}>
         <strong>{message.role === 'user' ? 'Bạn' : 'Trợ Lý'}</strong>
-        <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>{message.content}</ReactMarkdown>
+        <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath, remarkDollarDisplayMath]} rehypePlugins={[rehypeKatex]}>{message.content}</ReactMarkdown>
       </article>)}
       {(busy && enabled || globalBusy) && <article className="chat-message chat-assistant chat-typing" role="status"><strong>Trợ Lý</strong><span>Đang tìm trong thư viện…</span></article>}
     </div>
