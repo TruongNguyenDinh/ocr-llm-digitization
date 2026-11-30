@@ -6,14 +6,25 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
+import rehypeRaw from 'rehype-raw'
+import rehypeSanitize from 'rehype-sanitize'
 
 const server = await createServer({ server: { middlewareMode: true }, appType: 'custom' })
 try {
   const { remarkDollarDisplayMath } = await server.ssrLoadModule('/src/services/displayMath.ts')
 
+  // Same rehype pipeline as the document view and the review modal: raw HTML,
+  // sanitize (which strips the "math-display" class), then KaTeX.
   function render(markdown, plugins) {
     return renderToStaticMarkup(React.createElement(ReactMarkdown, {
-      remarkPlugins: plugins, rehypePlugins: [rehypeKatex],
+      remarkPlugins: plugins, rehypePlugins: [rehypeRaw, rehypeSanitize, rehypeKatex],
+    }, markdown))
+  }
+
+  // Chat panel pipeline: KaTeX only.
+  function renderChat(markdown) {
+    return renderToStaticMarkup(React.createElement(ReactMarkdown, {
+      remarkPlugins: [remarkGfm, remarkMath, remarkDollarDisplayMath], rehypePlugins: [rehypeKatex],
     }, markdown))
   }
 
@@ -29,6 +40,11 @@ try {
   const fixed = render(ocrLine, [remarkGfm, remarkMath, remarkDollarDisplayMath])
   assert.doesNotMatch(fixed, /katex-error/)
   assert.match(fixed, /katex-display/)
+  assert.match(fixed, /We can also define GLU variants/)
+
+  const chat = renderChat(ocrLine)
+  assert.doesNotMatch(chat, /katex-error/)
+  assert.match(chat, /katex-display/)
 
   // Single-dollar formulas stay inline.
   const inline = render('Value $x=2$ here', [remarkGfm, remarkMath, remarkDollarDisplayMath])
