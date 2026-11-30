@@ -15,10 +15,13 @@ class OllamaEmbeddingClient:
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
         if not texts:
             return []
-        if any(not isinstance(text, str) or not text.strip() for text in texts):
-            raise ValueError("Embedding input must contain non-empty strings")
+        for text in texts:
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError("Embedding input must contain non-empty strings")
         response = self._client._request("/api/embed", {"model": self.model, "input": list(texts)})
-        vectors = response.get("embeddings") if isinstance(response, dict) else None
+        vectors = None
+        if isinstance(response, dict):
+            vectors = response.get("embeddings")
         if not isinstance(vectors, list) or len(vectors) != len(texts):
             raise OllamaError("Ollama embedding response vector count did not match input count")
         normalized: list[list[float]] = []
@@ -30,8 +33,9 @@ class OllamaEmbeddingClient:
                 values = [float(value) for value in vector]
             except (TypeError, ValueError) as exc:
                 raise OllamaError("Ollama embedding contained a non-numeric value") from exc
-            if not all(math.isfinite(value) for value in values):
-                raise OllamaError("Ollama embedding contained a non-finite value")
+            for value in values:
+                if not math.isfinite(value):  # NaN or infinity
+                    raise OllamaError("Ollama embedding contained a non-finite value")
             if dimension is not None and len(values) != dimension:
                 raise OllamaError("Ollama returned embedding vectors with inconsistent dimensions")
             dimension = len(values)

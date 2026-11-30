@@ -4,6 +4,13 @@ from typing import Any, Iterable
 from uuid import uuid4
 
 from .client import ChatClient, LLMClientError
+from .context_budget import (
+    CLASSIFICATION_NUM_CTX,
+    CORRECTION_NUM_CTX,
+    MAX_CORRECTION_SEGMENT_BYTES,
+    build_classification_context,
+    split_text_by_bytes,
+)
 from .correction_guard import constrain_corrections
 from .ollama_client import OllamaClient
 from .markdown_review import preserve_protected_content
@@ -23,14 +30,19 @@ class LLMWorkflowError(RuntimeError):
 
 
 def load_labels(path: str | Path | None = None) -> dict[str, str]:
-    label_path = Path(path) if path is not None else Path(__file__).with_name("labels.json")
+    if path is not None:
+        label_path = Path(path)
+    else:
+        label_path = Path(__file__).with_name("labels.json")
     try:
         data = json.loads(label_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise LLMWorkflowError(f"Could not load label registry {label_path}: {exc}") from exc
     if not isinstance(data, dict) or not data:
         raise LLMWorkflowError("Label registry must be a non-empty JSON object")
-    labels = {str(code): str(name) for code, name in data.items()}
+    labels = {}
+    for code, name in data.items():
+        labels[str(code)] = str(name)
     if "0" not in labels:
         raise LLMWorkflowError("Label registry must define code '0' as fallback")
     return labels
@@ -50,7 +62,88 @@ class LocalLLMWorkflow:
             client = OllamaClient()
         self.client = client
         self.model = getattr(client, "model", "unknown")
-        self.labels = labels if labels is not None else load_labels()
+        if labels is None:
+            labels = load_labels()
+        self.labels = labels
+
+    def _correct_segment(self, page_id: str, segment: str, part: int, parts: int) -> str:
+        # Send only the text between leading/trailing whitespace and reattach it unchanged,
+        # so the segments still concatenate to the exact page layout.
+        core = segment.strip()
+        if not core:
+            return segment
+        lead = segment[: len(segment) - len(segment.lstrip())]
+        trail = segment[len(segment.rstrip()):]
+        label = f"Trang {page_id}"
+        if parts > 1:
+            label += f", phần {part}/{parts}"
+        response = self.client.chat(
+            [
+                {"role": "system", "content": CORRECTION_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        f"{label}. Sửa lỗi OCR trong phần dữ liệu sau.\n"
+                        f"<document_page>\n{core}\n</document_page>"
+                    ),
+                },
+            ],
+            response_format={
+                "type": "object",
+                "properties": {"corrected_text": {"type": "string"}},
+                "required": ["corrected_text"],
+            },
+            num_ctx=CORRECTION_NUM_CTX,
+        )
+        # Keep only safe typo fixes, then restore formulas and other protected spans.
+        suggested = parse_corrected_text(response)
+        constrained = constrain_corrections(core, suggested)
+        corrected = preserve_protected_content(core, constrained)
+        return lead + corrected + trail
+
+    def _correct_page(self, page: PageText) -> str:
+        """Correct one page; a page larger than the segment budget is corrected in parts."""
+        segments = split_text_by_bytes(page.text, MAX_CORRECTION_SEGMENT_BYTES)
+        if not segments:
+            return page.text
+        corrected_segments = []
+        for index, segment in enumerate(segments, start=1):
+            corrected_segments.append(
+                self._correct_segment(page.page_id, segment, index, len(segments))
+            )
+        return "".join(corrected_segments)
+
+    def classification_request(
+        self, document_text: str
+    ) -> tuple[list[dict[str, str]], dict[str, Any]]:
+        """Messages and JSON schema for the classification/metadata call."""
+        label_lines = []
+        for code, name in sorted(self.labels.items()):
+            label_lines.append(f"- {code}: {name}")
+        label_list = "\n".join(label_lines)
+        messages = [
+            {"role": "system", "content": CLASSIFICATION_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": (
+                    f"Danh sách nhãn:\n{label_list}\n\n"
+                    "Trích xuất thông tin từ toàn bộ văn bản theo trang:\n"
+                    f"<document>\n{document_text}\n</document>"
+                ),
+            },
+        ]
+        response_format = {
+            "type": "object",
+            "properties": {
+                "label_code": {"type": "string", "enum": sorted(self.labels)},
+                "sender": {"type": ["string", "null"]},
+                "recipient": {"type": ["string", "null"]},
+                "date_time": {"type": ["string", "null"]},
+                "document_type": {"type": "string"},
+            },
+            "required": ["label_code", "sender", "recipient", "date_time", "document_type"],
+        }
+        return messages, response_format
 
     def process_pages(
         self,
@@ -84,26 +177,7 @@ class LocalLLMWorkflow:
         corrected_pages: list[CorrectedPage] = []
         for page in normalized_pages:
             try:
-                response = self.client.chat(
-                    [
-                        {"role": "system", "content": CORRECTION_SYSTEM_PROMPT},
-                        {
-                            "role": "user",
-                            "content": (
-                                f"Trang {page.page_id}. Sửa lỗi OCR trong phần dữ liệu sau.\n"
-                                f"<document_page>\n{page.text}\n</document_page>"
-                            ),
-                        },
-                    ],
-                    response_format={
-                        "type": "object",
-                        "properties": {"corrected_text": {"type": "string"}},
-                        "required": ["corrected_text"],
-                    },
-                )
-                corrected_text = preserve_protected_content(
-                    page.text, constrain_corrections(page.text, parse_corrected_text(response))
-                )
+                corrected_text = self._correct_page(page)
             except (LLMClientError, LLMResponseError, KeyError, TypeError) as exc:
                 raise LLMWorkflowError(
                     f"Could not correct page {page.page_id} of {document_name}: {exc}"
@@ -116,45 +190,16 @@ class LocalLLMWorkflow:
                 )
             )
 
-        corrected_document = "\n\n".join(
-            f"[{page.page_id}]\n{page.corrected_text}" for page in corrected_pages
-        )
-        label_list = "\n".join(
-            f"- {code}: {name}" for code, name in sorted(self.labels.items())
-        )
+        # Bounded excerpt instead of the whole document: a long document no longer
+        # overflows the model window (Ollama would silently drop the opening pages).
+        page_texts = []
+        for page in corrected_pages:
+            page_texts.append((page.page_id, page.corrected_text))
+        corrected_document = build_classification_context(page_texts)
+        messages, response_format = self.classification_request(corrected_document)
         try:
             metadata_response = self.client.chat(
-                [
-                    {"role": "system", "content": CLASSIFICATION_SYSTEM_PROMPT},
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Danh sách nhãn:\n{label_list}\n\n"
-                            "Trích xuất thông tin từ toàn bộ văn bản theo trang:\n"
-                            f"<document>\n{corrected_document}\n</document>"
-                        ),
-                    },
-                ],
-                response_format={
-                    "type": "object",
-                    "properties": {
-                        "label_code": {
-                            "type": "string",
-                            "enum": sorted(self.labels),
-                        },
-                        "sender": {"type": ["string", "null"]},
-                        "recipient": {"type": ["string", "null"]},
-                        "date_time": {"type": ["string", "null"]},
-                        "document_type": {"type": "string"},
-                    },
-                    "required": [
-                        "label_code",
-                        "sender",
-                        "recipient",
-                        "date_time",
-                        "document_type",
-                    ],
-                },
+                messages, response_format=response_format, num_ctx=CLASSIFICATION_NUM_CTX
             )
             metadata = parse_metadata(metadata_response, self.labels)
         except (LLMClientError, LLMResponseError) as exc:

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import ReactMarkdown from 'react-markdown'
 import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
@@ -11,7 +11,9 @@ import { AICommandSuggestion } from './AICommandSuggestion'
 type Message = { role: 'user' | 'assistant'; content: string }
 type GlobalMessage = Message & { results?: LibrarySearchHit[]; total?: number; page?: number; pageSize?: number; question?: string }
 const base = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
-const defaultContextLimit = 24000
+// Matches MAX_QUESTION_BYTES in backend/llm/document_chat.py. Older turns are summarised
+// server-side, so the question length is the only limit a conversation can reach.
+const defaultQuestionLimit = 2000
 
 function byteLength(value: string): number {
   return new TextEncoder().encode(value).length
@@ -19,6 +21,25 @@ function byteLength(value: string): number {
 
 function formatBytes(value: number): string {
   return `${Math.max(0, value).toLocaleString('vi-VN')} byte`
+}
+
+/** "Previous / Next" buttons for library search results. `page` starts at 0. */
+function SearchPager({ question, page, pageSize, total, busy, onPage }: {
+  question: string
+  page: number
+  pageSize: number
+  total: number
+  busy: boolean
+  onPage?: (question: string, page: number) => void | Promise<void>
+}) {
+  const pageCount = Math.ceil(total / pageSize)
+  const isFirstPage = page === 0
+  const isLastPage = (page + 1) * pageSize >= total
+  return <div className="global-search-pages">
+    <span>{page + 1}/{pageCount}</span>
+    <button type="button" disabled={busy || isFirstPage} onClick={() => onPage?.(question, page - 1)}>Trước</button>
+    <button type="button" disabled={busy || isLastPage} onClick={() => onPage?.(question, page + 1)}>Tiếp</button>
+  </div>
 }
 
 export function ChatPanel({ document, globalMessages = [], globalBusy = false, globalError, onGlobalSearch, onGlobalPage, onOpenCitation }: {
@@ -39,16 +60,14 @@ export function ChatPanel({ document, globalMessages = [], globalBusy = false, g
   const [error, setError] = useState<string | null>(null)
   const [greeting, setGreeting] = useState('')
   const [hasAsked, setHasAsked] = useState(false)
-  const [contextLimit, setContextLimit] = useState(defaultContextLimit)
-  const [lastContextBytes, setLastContextBytes] = useState(0)
+  const [questionLimit, setQuestionLimit] = useState(defaultQuestionLimit)
   const request = useRef<AbortController | null>(null)
   const messagesContainer = useRef<HTMLDivElement>(null)
   const documentId = document?.id
-  const contextUsed = lastContextBytes + byteLength(draft)
-  const contextRemaining = Math.max(0, contextLimit - contextUsed)
-  const contextPercent = Math.min(100, contextUsed / contextLimit * 100)
-  const contextStatus = contextUsed > contextLimit ? 'exhausted' : contextRemaining < contextLimit * 0.15 ? 'near' : 'ok'
   const aiCommandActive = hasAICommand(draft)
+  const questionBytes = aiCommandActive ? 0 : byteLength(draft.trim())
+  const questionTooLong = questionBytes > questionLimit
+  const showQuestionLength = questionBytes > questionLimit * 0.8
   const composerText = aiCommandActive ? draft.trimStart().replace(/^@ai\s*:\s*/i, '') : draft
   const showAIOption = inputFocused && !suggestionDismissed && suggestsAICommand(draft)
   function selectAICommand() { setDraft('@AI: '); setSuggestionDismissed(true) }
@@ -60,8 +79,6 @@ export function ChatPanel({ document, globalMessages = [], globalBusy = false, g
     setError(null)
     setDraft('')
     setHasAsked(false)
-    setContextLimit(defaultContextLimit)
-    setLastContextBytes(0)
     setBusy(false)
     return () => { request.current?.abort() }
   }, [documentId])
@@ -80,9 +97,10 @@ export function ChatPanel({ document, globalMessages = [], globalBusy = false, g
       return
     }
     if (!document || busy || !enabled) return
+    // Send at most the last 40 messages (the API limit).
     const history: Message[] = [...messages, { role: 'user' as const, content: input }].slice(-40)
-    if (input) setHasAsked(true)
     if (input) {
+      setHasAsked(true)
       setMessages(history)
       setDraft('')
     }
@@ -96,16 +114,87 @@ export function ChatPanel({ document, globalMessages = [], globalBusy = false, g
         body: JSON.stringify({ messages: history }), signal: controller.signal,
       })
       const data = await response.json()
-      if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Không gọi được trợ lý AI.')
+      if (!response.ok) {
+        if (typeof data.detail === 'string') throw new Error(data.detail)
+        throw new Error('Không gọi được trợ lý AI.')
+      }
+      // The conversation was reset while waiting: ignore this answer.
       if (controller.signal.aborted) return
-      if (typeof data.context_limit_bytes === 'number') setContextLimit(data.context_limit_bytes)
-      if (typeof data.context_used_bytes === 'number') setLastContextBytes(data.context_used_bytes)
+      if (typeof data.question_limit_bytes === 'number') setQuestionLimit(data.question_limit_bytes)
       setEnabled(true)
-      if (input) setMessages([...history, { role: 'assistant', content: data.answer }])
-      else setGreeting(data.answer)
+      if (input) {
+        setMessages([...history, { role: 'assistant', content: data.answer }])
+      } else {
+        setGreeting(data.answer)
+      }
     } catch (cause) {
-      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : 'Không kết nối được AI.')
-    } finally { if (!controller.signal.aborted) setBusy(false) }
+      if (!controller.signal.aborted) {
+        if (cause instanceof Error) {
+          setError(cause.message)
+        } else {
+          setError('Không kết nối được AI.')
+        }
+      }
+    } finally {
+      if (!controller.signal.aborted) setBusy(false)
+    }
+  }
+
+  // Links open inside the app, unless a modifier key asks for a new tab or window.
+  function handleCitationClick(event: ReactMouseEvent<HTMLAnchorElement>, hit: LibrarySearchHit) {
+    if (onOpenCitation && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+      event.preventDefault()
+      onOpenCitation(hit)
+    }
+  }
+
+  function handleDraftChange(value: string) {
+    setSuggestionDismissed(false)
+    // While "@AI:" is active, the textarea shows only the text after it,
+    // so put the prefix back before saving the draft.
+    if (!aiCommandActive) {
+      setDraft(value)
+    } else if (value) {
+      setDraft(`@AI: ${value}`)
+    } else {
+      setDraft('@AI:')
+    }
+  }
+
+  function handleKeyDown(event: ReactKeyboardEvent<HTMLTextAreaElement>) {
+    // Ignore keys while an input method (e.g. Vietnamese Telex) is composing a character.
+    if (event.nativeEvent.isComposing) return
+    if (showAIOption && ['Enter', 'Tab', 'ArrowDown'].includes(event.key)) {
+      event.preventDefault()
+      selectAICommand()
+      return
+    }
+    if (showAIOption && event.key === 'Escape') {
+      event.preventDefault()
+      setSuggestionDismissed(true)
+      return
+    }
+    // Backspace in an empty "@AI:" field removes the command.
+    if (aiCommandActive && !composerText && event.key === 'Backspace') {
+      event.preventDefault()
+      setDraft('')
+      return
+    }
+    // Enter sends; Shift+Enter adds a new line.
+    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault()
+      void send(draft)
+    }
+  }
+
+  // Decide whether the send button is disabled.
+  let sendDisabled = busy || globalBusy || !draft.trim()
+  if (!sendDisabled) {
+    if (aiCommandActive) {
+      sendDisabled = !parseAICommand(draft)
+    } else {
+      sendDisabled = !document || !enabled || questionTooLong
+    }
   }
 
   function startNewConversation() {
@@ -115,7 +204,6 @@ export function ChatPanel({ document, globalMessages = [], globalBusy = false, g
     setError(null)
     setDraft('')
     setHasAsked(false)
-    setLastContextBytes(0)
   }
 
   function enableConversation() {
@@ -128,11 +216,6 @@ export function ChatPanel({ document, globalMessages = [], globalBusy = false, g
       <span className="chat-document">{document.name}</span>
       {enabled && <button type="button" className="chat-new" disabled={busy} onClick={startNewConversation}>Cuộc trò chuyện mới</button>}
     </div>}
-    {document && <div className={`chat-context ${contextStatus}`} aria-live="polite" title="Context của prompt gần nhất; tài liệu được tìm đoạn phù hợp theo từng câu hỏi">
-      <div className="chat-context-label"><span>Context còn {formatBytes(contextRemaining)}</span>
-        <strong>{contextStatus === 'exhausted' ? 'Đã đầy' : contextStatus === 'near' ? 'Sắp đầy' : 'Còn đủ'}</strong></div>
-      <div className="chat-context-track"><span style={{ width: `${contextPercent}%` }} /></div>
-    </div>}
     {!enabled && <button className="chat-enable" type="button" disabled={!document || busy} onClick={enableConversation}>
       Bật trò chuyện
     </button>}
@@ -142,18 +225,12 @@ export function ChatPanel({ document, globalMessages = [], globalBusy = false, g
         <strong>{message.role === 'user' ? 'Bạn' : 'Trợ Lý'}</strong>
         <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>{message.content}</ReactMarkdown>
         {message.results?.length ? <div className="global-search-results" aria-label="Tài liệu tìm được">
-          {message.results.map(hit => <a key={hit.document_id} href={`?document=${encodeURIComponent(hit.document_id)}`} className="global-document-link" onClick={event => {
-            if (onOpenCitation && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
-              event.preventDefault(); onOpenCitation(hit)
-            }
-          }}>
+          {message.results.map(hit => <a key={hit.document_id} href={`?document=${encodeURIComponent(hit.document_id)}`} className="global-document-link" onClick={event => handleCitationClick(event, hit)}>
             <span aria-hidden="true">▤</span><span>{hit.document_name}</span><span aria-hidden="true">↗</span>
           </a>)}
-          {message.pageSize && message.total && message.total > message.pageSize && message.question && <div className="global-search-pages">
-            <span>{(message.page ?? 0) + 1}/{Math.ceil(message.total / message.pageSize)}</span>
-            <button type="button" disabled={globalBusy || (message.page ?? 0) === 0} onClick={() => onGlobalPage?.(message.question!, (message.page ?? 0) - 1)}>Trước</button>
-            <button type="button" disabled={globalBusy || ((message.page ?? 0) + 1) * message.pageSize >= message.total} onClick={() => onGlobalPage?.(message.question!, (message.page ?? 0) + 1)}>Tiếp</button>
-          </div>}
+          {message.pageSize && message.total && message.total > message.pageSize && message.question && <SearchPager
+            question={message.question} page={message.page ?? 0} pageSize={message.pageSize} total={message.total}
+            busy={globalBusy} onPage={onGlobalPage} />}
         </div> : null}
       </article>)}
       {messages.map((message, index) => <article key={index} className={`chat-message chat-${message.role}`}>
@@ -174,17 +251,14 @@ export function ChatPanel({ document, globalMessages = [], globalBusy = false, g
         <textarea aria-label="Tin nhắn cho trợ lý" placeholder={document ? 'Hỏi về tài liệu… hoặc nhập @AI: để tìm toàn thư viện' : 'Nhập @AI: để tìm trong thư viện…'} rows={2} value={composerText}
           aria-controls={showAIOption ? 'chat-ai-options' : undefined}
           onFocus={() => setInputFocused(true)} onBlur={() => setInputFocused(false)}
-          disabled={busy || globalBusy} onChange={event => { setSuggestionDismissed(false); setDraft(aiCommandActive ? (event.target.value ? `@AI: ${event.target.value}` : '@AI:') : event.target.value) }}
-          onKeyDown={event => {
-            if (event.nativeEvent.isComposing) return
-            if (showAIOption && ['Enter', 'Tab', 'ArrowDown'].includes(event.key)) { event.preventDefault(); selectAICommand(); return }
-            if (showAIOption && event.key === 'Escape') { event.preventDefault(); setSuggestionDismissed(true); return }
-            if (aiCommandActive && !composerText && event.key === 'Backspace') { event.preventDefault(); setDraft(''); return }
-            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(draft) }
-          }} />
+          disabled={busy || globalBusy} onChange={event => handleDraftChange(event.target.value)}
+          onKeyDown={handleKeyDown} />
       </div>
+      {showQuestionLength && <p className={`chat-question-length${questionTooLong ? ' too-long' : ''}`} aria-live="polite">
+        {questionTooLong ? 'Câu hỏi quá dài, hãy rút gọn' : 'Câu hỏi gần đạt giới hạn'} · {formatBytes(questionBytes)}/{formatBytes(questionLimit)}
+      </p>}
       <div className="composer-footer"><span>Trợ Lý</span>
-        <button type="submit" className="send-button" aria-label="Gửi tin nhắn" disabled={busy || globalBusy || !draft.trim() || (aiCommandActive ? !parseAICommand(draft) : (!document || !enabled || contextUsed > contextLimit))}>↑</button>
+        <button type="submit" className="send-button" aria-label="Gửi tin nhắn" disabled={sendDisabled}>↑</button>
       </div>
       <p className="chat-note">AI có thể mắc lỗi. Vui lòng kiểm tra lại thông tin.</p>
     </form>

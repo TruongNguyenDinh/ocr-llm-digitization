@@ -11,6 +11,13 @@ type CorrectionControlsProps = {
   onStartOrOpen: () => void
 }
 
+function buttonLabel(isLoading: boolean, isFinalized: boolean, hasReview: boolean): string {
+  if (isLoading) return 'Đang xử lý…'
+  if (isFinalized) return 'Đã lưu cuối'
+  if (hasReview) return 'Mở lại đối chiếu'
+  return 'So sánh và sửa'
+}
+
 export function CorrectionControls({
   provider,
   canStart,
@@ -36,7 +43,7 @@ export function CorrectionControls({
         </select>
         <button className="correction-button" type="button"
           disabled={(!canStart && !hasReview) || isLoading || isFinalized} onClick={onStartOrOpen}>
-          ✳ <span>{isLoading ? 'Đang xử lý…' : isFinalized ? 'Đã lưu cuối' : hasReview ? 'Mở lại đối chiếu' : 'So sánh và sửa'}</span>
+          ✳ <span>{buttonLabel(isLoading, isFinalized, hasReview)}</span>
         </button>
       </div>
       {error && <p className="correction-error" role="alert">{error}</p>}

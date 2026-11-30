@@ -3,10 +3,18 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-# PaddleX currently defaults PaddleOCR-VL to 8192 generated tokens. Use a very
-# high ceiling so inference normally ends on the model's EOS token instead.
-# This is the largest practical signed 32-bit limit accepted by its generator.
-UNLIMITED_MAX_NEW_TOKENS = 2_147_483_647
+# Upper bound on tokens generated for ONE layout block (a paragraph, table, seal...).
+# A dense full-page text block needs well under 2,000 tokens. Without a bound the
+# VLM can fall into a repetition loop on a stamp/signature/blurred table and never
+# stop (observed: GPU at 100% for 6 h without finishing an 8-page PDF). 4096 is
+# PaddleX's own default; the local backend ignores repetition_penalty.
+MAX_NEW_TOKENS_PER_BLOCK = 4096
+
+# Pages per layout-detection batch. PaddleX's default of 8 makes the pipeline
+# yield results only after every 8 pages, so progress jumped 0/10 -> 8/10.
+# One page per batch yields each page as soon as it is recognised.
+LAYOUT_BATCH_SIZE = 1
+PIPELINE_NAME = "PaddleOCR-VL-1.6"
 
 
 def _warmup_cuda_embedding() -> None:
@@ -34,6 +42,7 @@ class PaddleOCRVLEngine:
             try:
                 _warmup_cuda_embedding()
                 from paddleocr import PaddleOCRVL
+                from paddlex.inference import load_pipeline_config
             except ImportError as exc:
                 raise RuntimeError(
                     'PaddleOCR-VL is unavailable. Install '
@@ -41,7 +50,10 @@ class PaddleOCRVLEngine:
                     "inference runtime."
                 ) from exc
 
+            config = load_pipeline_config(PIPELINE_NAME)
+            config["SubModules"]["LayoutDetection"]["batch_size"] = LAYOUT_BATCH_SIZE
             pipeline = PaddleOCRVL(
+                paddlex_config=config,
                 use_doc_orientation_classify=True,
                 use_doc_unwarping=True,
                 device="gpu:0",
@@ -60,7 +72,7 @@ class PaddleOCRVLEngine:
 
         yield from predict_iter(
             input=str(input_path),
-            max_new_tokens=UNLIMITED_MAX_NEW_TOKENS,
+            max_new_tokens=MAX_NEW_TOKENS_PER_BLOCK,
         )
 
     def close(self) -> None:

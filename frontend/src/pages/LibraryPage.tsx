@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 
 const apiBase = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 const libraryUrl = `${apiBase}/api/library`
@@ -24,8 +24,14 @@ const legacyCategory: Record<string, string> = {
   textbook: 'book', newspaper: 'book', magazine: 'book',
 }
 
+/** Vietnamese name of a category; old category names are mapped to the new ones. */
 function readableCategory(value: string): string {
-  const category = categoryNames[value] ? value : legacyCategory[value] ?? 'document'
+  let category: string
+  if (categoryNames[value]) {
+    category = value
+  } else {
+    category = legacyCategory[value] ?? 'document'
+  }
   return categoryNames[category]
 }
 
@@ -34,17 +40,29 @@ const categories: Category[] = allowedCategories.map(value => ({ value, label: r
 function CategoryIcon({ category }: { category: string }) {
   const isLetter = ['letter', 'email', 'invitation', 'official_letter'].includes(category)
   const isReport = ['report', 'research_paper', 'thesis', 'essay'].includes(category)
-  return <svg className="library-category-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    {isLetter ? <>
+
+  let shapes: ReactNode
+  if (isLetter) {
+    // Envelope
+    shapes = <>
       <rect x="3.5" y="5" width="17" height="14" rx="3" />
       <path d="m5 7 7 5 7-5" />
-    </> : isReport ? <>
+    </>
+  } else if (isReport) {
+    // Page with lines
+    shapes = <>
       <path d="M6 3.75h8l4 4v12.5H6a2 2 0 0 1-2-2v-12.5a2 2 0 0 1 2-2Z" />
       <path d="M14 4v4h4M8 12h7M8 15.5h7" />
-    </> : <>
+    </>
+  } else {
+    // Folder
+    shapes = <>
       <path d="M3.5 7.5h7l2 2h8v8.75a2.25 2.25 0 0 1-2.25 2.25h-12.5a2.25 2.25 0 0 1-2.25-2.25Z" />
       <path d="M3.5 8V5.75A2.25 2.25 0 0 1 5.75 3.5h4L12 5.75h4" />
-    </>}
+    </>
+  }
+  return <svg className="library-category-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    {shapes}
   </svg>
 }
 
@@ -67,6 +85,7 @@ export function LibraryPage({ active = true, onSelectDocument }: {
     const controller = new AbortController()
     setLoading(true)
     setError(null)
+    // Wait 220 ms before searching, so typing does not send a request per key.
     const timer = window.setTimeout(async () => {
       const params = new URLSearchParams({ q: query, offset: String(offset), limit: '20' })
       if (category) params.set('label_name', category)
@@ -79,12 +98,21 @@ export function LibraryPage({ active = true, onSelectDocument }: {
           setTotal(data.total)
         }
       } catch (requestError) {
-        if (!controller.signal.aborted) setError(requestError instanceof Error ? requestError.message : 'Đã xảy ra lỗi.')
+        if (!controller.signal.aborted) {
+          if (requestError instanceof Error) {
+            setError(requestError.message)
+          } else {
+            setError('Đã xảy ra lỗi.')
+          }
+        }
       } finally {
         if (!controller.signal.aborted) setLoading(false)
       }
     }, 220)
-    return () => { window.clearTimeout(timer); controller.abort() }
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
   }, [query, category, offset, refresh, active])
 
   const selectedCategory = useMemo(() => categories.find(item => item.value === category), [categories, category])
@@ -93,6 +121,52 @@ export function LibraryPage({ active = true, onSelectDocument }: {
     setCategory(value)
     setOffset(0)
     setCategoryOpen(false)
+  }
+
+  function reload() {
+    setRefresh(value => value + 1)
+  }
+
+  /** The list area: loading, error, empty message, or the document cards. */
+  function renderContent() {
+    if (loading) {
+      return <div className="library-page-state" role="status"><span className="viewer-spinner" />Đang tải tài liệu…</div>
+    }
+    if (error) {
+      return <div className="library-page-state library-page-error" role="alert"><p>{error}</p>
+        <button type="button" onClick={reload}>Thử lại</button></div>
+    }
+    if (!items.length) {
+      let emptyTitle = 'Chưa có tài liệu đã lưu'
+      if (category) {
+        emptyTitle = `Chưa có tài liệu thuộc “${selectedCategory?.label ?? readableCategory(category)}”`
+      }
+      let emptyHint = 'Tài liệu đã hoàn tất duyệt sẽ xuất hiện tại đây.'
+      if (query) {
+        emptyHint = 'Thử từ khóa khác hoặc chọn danh mục khác.'
+      }
+      return <div className="library-page-state library-page-empty">
+        <div className="library-empty-icon"><CategoryIcon category={category || 'all'} /></div>
+        <h2>{emptyTitle}</h2>
+        <p>{emptyHint}</p>
+      </div>
+    }
+    return <>
+      <div className="library-card-grid">{items.map(item => <button type="button" className="library-document-card" key={item.document_id}
+        onClick={() => onSelectDocument(item.document_id)}>
+        <span className="library-card-icon"><CategoryIcon category={item.label_name} /></span>
+        <span className="library-card-label">{readableCategory(item.label_name)}</span>
+        <strong>{item.name}</strong>
+        <span className="library-card-meta">{item.page_count} trang <span aria-hidden="true">·</span> {new Date(item.created_at).toLocaleDateString('vi-VN')}</span>
+        <span className="library-card-open">Mở trên Dashboard <span aria-hidden="true">↗</span></span>
+      </button>)}</div>
+      {/* 20 documents per page */}
+      {total > 20 && <nav className="library-page-pagination" aria-label="Phân trang tài liệu">
+        <button type="button" disabled={offset === 0} onClick={() => setOffset(value => Math.max(0, value - 20))}>Trước</button>
+        <span>{offset + 1}–{Math.min(offset + items.length, total)} / {total}</span>
+        <button type="button" disabled={offset + 20 >= total} onClick={() => setOffset(value => value + 20)}>Sau</button>
+      </nav>}
+    </>
   }
 
   return <main className="library-page">
@@ -129,34 +203,12 @@ export function LibraryPage({ active = true, onSelectDocument }: {
             </button>)}
           </div>}
         </div>
-        <button type="button" className="library-page-refresh" onClick={() => setRefresh(value => value + 1)}>
+        <button type="button" className="library-page-refresh" onClick={reload}>
           <span aria-hidden="true">↻</span> Làm mới
         </button>
       </div>
 
-      {loading ? <div className="library-page-state" role="status"><span className="viewer-spinner" />Đang tải tài liệu…</div>
-        : error ? <div className="library-page-state library-page-error" role="alert"><p>{error}</p>
-          <button type="button" onClick={() => setRefresh(value => value + 1)}>Thử lại</button></div>
-          : !items.length ? <div className="library-page-state library-page-empty">
-            <div className="library-empty-icon"><CategoryIcon category={category || 'all'} /></div>
-            <h2>{category ? `Chưa có tài liệu thuộc “${selectedCategory?.label ?? readableCategory(category)}”` : 'Chưa có tài liệu đã lưu'}</h2>
-            <p>{query ? 'Thử từ khóa khác hoặc chọn danh mục khác.' : 'Tài liệu đã hoàn tất duyệt sẽ xuất hiện tại đây.'}</p>
-          </div>
-          : <>
-            <div className="library-card-grid">{items.map(item => <button type="button" className="library-document-card" key={item.document_id}
-              onClick={() => onSelectDocument(item.document_id)}>
-              <span className="library-card-icon"><CategoryIcon category={item.label_name} /></span>
-              <span className="library-card-label">{readableCategory(item.label_name)}</span>
-              <strong>{item.name}</strong>
-              <span className="library-card-meta">{item.page_count} trang <span aria-hidden="true">·</span> {new Date(item.created_at).toLocaleDateString('vi-VN')}</span>
-              <span className="library-card-open">Mở trên Dashboard <span aria-hidden="true">↗</span></span>
-            </button>)}</div>
-            {total > 20 && <nav className="library-page-pagination" aria-label="Phân trang tài liệu">
-              <button type="button" disabled={offset === 0} onClick={() => setOffset(value => Math.max(0, value - 20))}>Trước</button>
-              <span>{offset + 1}–{Math.min(offset + items.length, total)} / {total}</span>
-              <button type="button" disabled={offset + 20 >= total} onClick={() => setOffset(value => value + 20)}>Sau</button>
-            </nav>}
-          </>}
+      {renderContent()}
     </section>
   </main>
 }

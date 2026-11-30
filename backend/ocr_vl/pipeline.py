@@ -65,6 +65,18 @@ def _document_name(input_path: Path) -> str:
     return name
 
 
+def _block_sort_key(item: tuple[int, dict[str, Any]]) -> tuple[bool, Any, int]:
+    """Sort blocks by "block_order"; blocks without it go last, in their original order."""
+    index, block = item
+    block_order = block.get("block_order")
+    has_no_order = block_order is None
+    if isinstance(block_order, (int, float)):
+        position = block_order
+    else:
+        position = index
+    return (has_no_order, position, index)
+
+
 def _plain_text_from_json(json_path: Path) -> str:
     """Extract ordered text blocks from PaddleOCR-VL JSON without Markdown syntax."""
     try:
@@ -72,23 +84,19 @@ def _plain_text_from_json(json_path: Path) -> str:
     except (OSError, ValueError) as exc:
         raise RuntimeError(f"Could not read OCR JSON {json_path}: {exc}") from exc
 
-    blocks = payload.get("parsing_res_list") if isinstance(payload, dict) else None
+    blocks = None
+    if isinstance(payload, dict):
+        blocks = payload.get("parsing_res_list")
     if not isinstance(blocks, list):
         raise RuntimeError(f"OCR JSON has no parsing_res_list: {json_path}")
 
-    indexed_blocks = [
-        (index, block) for index, block in enumerate(blocks) if isinstance(block, dict)
-    ]
-    ordered_blocks = sorted(
-        indexed_blocks,
-        key=lambda item: (
-            item[1].get("block_order") is None,
-            item[1].get("block_order")
-            if isinstance(item[1].get("block_order"), (int, float))
-            else item[0],
-            item[0],
-        ),
-    )
+    # Remember each block's original position so the sort can fall back to it.
+    indexed_blocks = []
+    for index, block in enumerate(blocks):
+        if isinstance(block, dict):
+            indexed_blocks.append((index, block))
+    ordered_blocks = sorted(indexed_blocks, key=_block_sort_key)
+
     text_blocks: list[str] = []
     for _, block in ordered_blocks:
         if str(block.get("block_label", "")).lower() in {"image", "header_image"}:
@@ -133,9 +141,9 @@ def _export_page(result: Any, page_number: int, staging_dir: Path) -> list[Path]
         markdown = markdown.replace(f"{item.name}/", f"{asset_name}/")
         markdown = markdown.replace(f"({item.name})", f"({asset_name})")
         if asset_target.is_dir():
-            exported_assets.extend(
-                path for path in asset_target.rglob("*") if path.is_file()
-            )
+            for path in asset_target.rglob("*"):
+                if path.is_file():
+                    exported_assets.append(path)
         else:
             exported_assets.append(asset_target)
 
@@ -143,7 +151,13 @@ def _export_page(result: Any, page_number: int, staging_dir: Path) -> list[Path]
     plain_text = _plain_text_from_json(json_target)
     text_target.write_text(plain_text, encoding="utf-8")
     shutil.rmtree(page_staging_dir)
-    return [json_target, markdown_target, text_target, *exported_assets]
+    return [json_target, markdown_target, text_target] + exported_assets
+
+
+def _report(progress_callback: ProgressCallback | None, event: dict[str, Any]) -> None:
+    """Send a progress event, if the caller asked for progress updates."""
+    if progress_callback is not None:
+        progress_callback(event)
 
 
 def process_document(
@@ -178,52 +192,48 @@ def process_document(
     pages: list[dict[str, Any]] = []
     ocr_engine: OCREngine | None = None
     try:
-        if progress_callback is not None:
-            progress_callback(
-                {
-                    "event": "processing_started",
-                    "document_name": document_name,
-                    "completed": 0,
-                    "total": page_count,
-                    "stage": "model_loading",
-                    "message": "Đang nạp PaddleOCR-VL và các model phụ trợ.",
-                }
-            )
-        ocr_engine = engine if engine is not None else PaddleOCRVLEngine()
-        if progress_callback is not None:
-            progress_callback(
-                {
-                    "event": "stage_changed",
-                    "stage": "document_preparation",
-                    "message": "Đã nạp model; đang chuẩn bị luồng nhận dạng tài liệu.",
-                }
-            )
+        _report(progress_callback, {
+            "event": "processing_started",
+            "document_name": document_name,
+            "completed": 0,
+            "total": page_count,
+            "stage": "model_loading",
+            "message": "Đang nạp PaddleOCR-VL và các model phụ trợ.",
+        })
+        if engine is not None:
+            ocr_engine = engine
+        else:
+            ocr_engine = PaddleOCRVLEngine()
+        _report(progress_callback, {
+            "event": "stage_changed",
+            "stage": "document_preparation",
+            "message": "Đã nạp model; đang chuẩn bị luồng nhận dạng tài liệu.",
+        })
+
+        # The engine yields one result per page; read them one at a time.
         results = iter(ocr_engine.predict(source))
         page_number = 0
         for next_page in range(1, page_count + 1):
-            if progress_callback is not None:
-                progress_callback(
-                    {
-                        "event": "page_started",
-                        "stage": "page_inference",
-                        "message": f"PaddleOCR-VL đang nhận dạng trang {next_page}/{page_count}.",
-                        "page_number": next_page,
-                    }
-                )
+            _report(progress_callback, {
+                "event": "page_started",
+                "stage": "page_inference",
+                "message": f"PaddleOCR-VL đang nhận dạng trang {next_page}/{page_count}.",
+                "page_number": next_page,
+            })
             try:
                 result = next(results)
             except StopIteration:
                 break
             page_number = next_page
-            if progress_callback is not None:
-                progress_callback(
-                    {
-                        "event": "stage_changed",
-                        "stage": "page_export",
-                        "message": f"Đã nhận dạng trang {page_number}; đang ghi Markdown, JSON và hình cắt.",
-                        "page_number": page_number,
-                    }
-                )
+            _report(progress_callback, {
+                "event": "stage_changed",
+                "stage": "page_export",
+                "message": f"Đã nhận dạng trang {page_number}; đang ghi Markdown, JSON và hình cắt.",
+                "page_number": page_number,
+            })
+
+            # Write the page into a temporary folder first, then move the files
+            # into the document folder, so a crash never leaves half a page.
             with tempfile.TemporaryDirectory(
                 prefix=f".{document_name}-{page_number:03d}-",
                 dir=output_root_path,
@@ -250,26 +260,21 @@ def process_document(
             }
             pages.append(page_record)
             output_files.extend(final_files)
-            if progress_callback is not None:
-                progress_callback(
-                    {
-                        "event": "page_completed",
-                        "document_name": document_name,
-                        "completed": page_number,
-                        "total": page_count,
-                        "page_number": page_number,
-                    }
-                )
+            _report(progress_callback, {
+                "event": "page_completed",
+                "document_name": document_name,
+                "completed": page_number,
+                "total": page_count,
+                "page_number": page_number,
+            })
 
         if page_number == page_count:
-            if progress_callback is not None:
-                progress_callback(
-                    {
-                        "event": "stage_changed",
-                        "stage": "result_validation",
-                        "message": "Đang kiểm tra số trang PaddleOCR-VL đã trả về.",
-                    }
-                )
+            _report(progress_callback, {
+                "event": "stage_changed",
+                "stage": "result_validation",
+                "message": "Đang kiểm tra số trang PaddleOCR-VL đã trả về.",
+            })
+            # The engine must not return more pages than the file has.
             try:
                 next(results)
             except StopIteration:
@@ -296,14 +301,11 @@ def process_document(
             f"{page_count} pages: {exc}"
         ) from exc
     finally:
-        if progress_callback is not None:
-            progress_callback(
-                {
-                    "event": "stage_changed",
-                    "stage": "model_release",
-                    "message": "Đang đóng model OCR và thu hồi tài nguyên.",
-                }
-            )
+        _report(progress_callback, {
+            "event": "stage_changed",
+            "stage": "model_release",
+            "message": "Đang đóng model OCR và thu hồi tài nguyên.",
+        })
         close_engine = getattr(ocr_engine, "close", None)
         if callable(close_engine):
             try:

@@ -20,14 +20,18 @@ def compare_pages(
     ocr_pages: Iterable[PageText | dict[str, object]],
     corrected_pages: Iterable[CorrectedPage],
 ) -> list[PageComparison]:
-    raw_pages = [
-        page
-        if isinstance(page, PageText)
-        else PageText(str(page["page_id"]), str(page["text"]))
-        for page in ocr_pages
-    ]
+    # Pages may be PageText objects or plain dictionaries.
+    raw_pages: list[PageText] = []
+    for page in ocr_pages:
+        if isinstance(page, PageText):
+            raw_pages.append(page)
+        else:
+            raw_pages.append(PageText(str(page["page_id"]), str(page["text"])))
     suggestions = list(corrected_pages)
-    if [page.page_id for page in raw_pages] != [page.page_id for page in suggestions]:
+
+    raw_ids = [page.page_id for page in raw_pages]
+    suggestion_ids = [page.page_id for page in suggestions]
+    if raw_ids != suggestion_ids:
         raise ValueError("OCR and corrected pages must have matching page IDs/order")
 
     comparisons: list[PageComparison] = []
@@ -35,8 +39,9 @@ def compare_pages(
         old_lines = raw.text.splitlines()
         new_lines = corrected.corrected_text.splitlines()
         matcher = SequenceMatcher(a=old_lines, b=new_lines, autojunk=False)
-        operations = [
-            {
+        operations = []
+        for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes():
+            operations.append({
                 "type": tag,
                 "old_start": old_start,
                 "old_end": old_end,
@@ -44,9 +49,7 @@ def compare_pages(
                 "new_end": new_end,
                 "old_lines": old_lines[old_start:old_end],
                 "new_lines": new_lines[new_start:new_end],
-            }
-            for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes()
-        ]
+            })
         comparisons.append(
             PageComparison(
                 page_id=raw.page_id,

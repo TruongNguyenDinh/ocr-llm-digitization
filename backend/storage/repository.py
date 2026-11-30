@@ -35,7 +35,11 @@ class SQLiteRepository:
                 )
                 """
             )
-            columns = {row[1] for row in connection.execute("PRAGMA table_info(documents)")}
+            # Add columns that older databases do not have yet.
+            # In "PRAGMA table_info", the column name is the second value of each row.
+            columns = set()
+            for row in connection.execute("PRAGMA table_info(documents)"):
+                columns.add(row[1])
             if "display_name" not in columns:
                 connection.execute("ALTER TABLE documents ADD COLUMN display_name TEXT NOT NULL DEFAULT ''")
             for name, declaration in (
@@ -120,7 +124,9 @@ class SQLiteRepository:
             raise ValueError(f"Unsupported index status: {status}")
         from datetime import datetime, timezone
 
-        indexed_at = datetime.now(timezone.utc).isoformat() if status == "indexed" else None
+        indexed_at = None
+        if status == "indexed":
+            indexed_at = datetime.now(timezone.utc).isoformat()
         with self.transaction() as connection:
             connection.execute(
                 "UPDATE documents SET index_status = ?, index_content_hash = ?, index_error = ?, indexed_at = ? WHERE document_id = ?",
@@ -133,9 +139,11 @@ class SQLiteRepository:
             rows = connection.execute(
                 "SELECT * FROM documents WHERE review_status = 'finalized' AND index_status != 'indexed' ORDER BY created_at, document_id"
             ).fetchall()
-        candidates = [dict(row) for row in rows]
-        for row in candidates:
-            row["digitized_page_paths"] = json.loads(row["digitized_page_paths"])
+        candidates = []
+        for row in rows:
+            candidate = dict(row)
+            candidate["digitized_page_paths"] = json.loads(candidate["digitized_page_paths"])
+            candidates.append(candidate)
         return candidates
 
     def list_finalized_documents(self) -> list[dict[str, Any]]:
@@ -144,9 +152,11 @@ class SQLiteRepository:
             rows = connection.execute(
                 "SELECT * FROM documents WHERE review_status = 'finalized' ORDER BY created_at DESC, document_id DESC"
             ).fetchall()
-        documents = [dict(row) for row in rows]
-        for row in documents:
-            row["digitized_page_paths"] = json.loads(row["digitized_page_paths"])
+        documents = []
+        for row in rows:
+            document = dict(row)
+            document["digitized_page_paths"] = json.loads(document["digitized_page_paths"])
+            documents.append(document)
         return documents
 
     def get_index_status(self) -> dict[str, int]:
@@ -154,6 +164,8 @@ class SQLiteRepository:
             rows = connection.execute(
                 "SELECT index_status, COUNT(*) FROM documents WHERE review_status = 'finalized' GROUP BY index_status"
             ).fetchall()
-        counts = {status: 0 for status in ("indexed", "pending", "failed")}
-        counts.update({status: int(count) for status, count in rows if status in counts})
+        counts = {"indexed": 0, "pending": 0, "failed": 0}
+        for status, count in rows:
+            if status in counts:
+                counts[status] = int(count)
         return counts

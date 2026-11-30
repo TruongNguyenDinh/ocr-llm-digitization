@@ -16,4 +16,6 @@ class ChatClient(Protocol):
         self,
         messages: Sequence[dict[str, str]],
         response_format: str | dict[str, Any] | None = None,
+        *,
+        num_ctx: int | None = None,
     ) -> str: ...

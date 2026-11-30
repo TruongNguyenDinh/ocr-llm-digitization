@@ -23,7 +23,16 @@ const acceptedFiles = '.pdf,.jpg,.jpeg,.png,.bmp,.tiff,.webp'
 export function UploadControl({ status, filename, completedPages, totalPages, error, stageMessage, stageStartedAt, lastActivityAt, currentPage, diagnostics, onSelectFile, onCancel, isCancelling }: UploadControlProps) {
   const isBusy = status === 'submitting' || status === 'queued' || status === 'running'
   const isProcessing = status === 'queued' || status === 'running'
-  const lastActivityAge = lastActivityAt ? Math.floor((Date.now() - Date.parse(lastActivityAt)) / 1000) : 0
+  // Seconds since the worker last reported anything.
+  let lastActivityAge = 0
+  if (lastActivityAt) {
+    lastActivityAge = Math.floor((Date.now() - Date.parse(lastActivityAt)) / 1000)
+  }
+  // Progress bar width; 5% is shown before the page count is known.
+  let progressPercent = 5
+  if (totalPages) {
+    progressPercent = Math.min(100, (completedPages / totalPages) * 100)
+  }
 
   function handleChange(event: ChangeEvent<HTMLInputElement>) {
     const file = event.currentTarget.files?.[0]
@@ -53,7 +62,7 @@ export function UploadControl({ status, filename, completedPages, totalPages, er
           </div>
           {isBusy && <>
             <div className="progress-caption"><span>{statusLabel(status)}</span><strong>{totalPages ? `${completedPages}/${totalPages} trang` : 'Đang chuẩn bị'}</strong></div>
-            <div className="progress-track"><span style={{ width: `${totalPages ? Math.min(100, (completedPages / totalPages) * 100) : 5}%` }} /></div>
+            <div className="progress-track"><span style={{ width: `${progressPercent}%` }} /></div>
             {status === 'running' && <div className="ocr-stage-status">
               <p>{stageMessage}</p>
               <span>

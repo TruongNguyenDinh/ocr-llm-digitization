@@ -46,26 +46,41 @@ def _protected_spans(markdown: str, *, include_math: bool = True) -> list[tuple[
         r"```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`",
         r"<[^>]+>",
     )
-    spans = [
-        (match.start(), match.end())
-        for pattern in patterns
-        for match in re.finditer(pattern, markdown)
-    ]
+    spans: list[tuple[int, int]] = []
+    for pattern in patterns:
+        for match in re.finditer(pattern, markdown):
+            spans.append((match.start(), match.end()))
+
     if include_math:
-        spans.extend((m.start(), m.end()) for m in _formula_matches(markdown))
+        for match in _formula_matches(markdown):
+            spans.append((match.start(), match.end()))
     return spans
+
+
+# Display math ($$...$$) or inline math ($...$). Escaped dollar signs are ignored.
+FORMULA_PATTERN = r"(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$|(?<![\\$])\$(?!\$)(?:\\.|[^$\n\\])+(?<!\\)\$(?!\$)"
 
 
 def _formula_matches(text: str) -> list[re.Match[str]]:
     protected = _protected_spans(text, include_math=False)
-    return [m for m in re.finditer(r"(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$|(?<![\\$])\$(?!\$)(?:\\.|[^$\n\\])+(?<!\\)\$(?!\$)", text)
-            if not _overlaps_protected(m.start(), m.end(), protected)]
+    formulas: list[re.Match[str]] = []
+    for match in re.finditer(FORMULA_PATTERN, text):
+        # A "$" inside a link, code or HTML is not a formula.
+        if not _overlaps_protected(match.start(), match.end(), protected):
+            formulas.append(match)
+    return formulas
 
 
 def _overlaps_protected(start: int, end: int, protected: list[tuple[int, int]]) -> bool:
-    if start == end:
-        return any(protected_start <= start <= protected_end for protected_start, protected_end in protected)
-    return any(start < protected_end and end > protected_start for protected_start, protected_end in protected)
+    for protected_start, protected_end in protected:
+        if start == end:
+            # An empty range (an insertion point) counts if it touches the span.
+            if protected_start <= start <= protected_end:
+                return True
+        else:
+            if start < protected_end and end > protected_start:
+                return True
+    return False
 
 
 def _find_all(text: str, needle: str) -> list[int]:
@@ -114,10 +129,10 @@ def _locate_replacement(
             return start, end
 
     if old_text:
-        candidates = [
-            position for position in _find_all(markdown, old_text)
-            if not _overlaps_protected(position, position + len(old_text), protected)
-        ]
+        candidates = []
+        for position in _find_all(markdown, old_text):
+            if not _overlaps_protected(position, position + len(old_text), protected):
+                candidates.append(position)
         if not candidates:
             raise MarkdownMappingError(
                 f"Could not map corrected OCR text onto Markdown: {old_text[:80]!r}"
@@ -147,10 +162,10 @@ def _locate_replacement(
     protected = _protected_spans(markdown)
     if not left:
         for right_size in range(len(right), 0, -1):
-            candidates = [
-                position for position in _find_all(markdown, right[:right_size])
-                if not _overlaps_protected(position, position, protected)
-            ]
+            candidates = []
+            for position in _find_all(markdown, right[:right_size]):
+                if not _overlaps_protected(position, position, protected):
+                    candidates.append(position)
             if candidates:
                 break
         if len(candidates) != 1:
@@ -182,11 +197,11 @@ def _locate_replacement(
 
 def _text_diff(raw_text: str, corrected_text: str) -> list[tuple[int, int, str, str]]:
     matcher = SequenceMatcher(None, raw_text, corrected_text, autojunk=False)
-    return [
-        (i1, i2, raw_text[i1:i2], corrected_text[j1:j2])
-        for tag, i1, i2, j1, j2 in matcher.get_opcodes()
-        if tag != "equal"
-    ]
+    differences: list[tuple[int, int, str, str]] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag != "equal":
+            differences.append((i1, i2, raw_text[i1:i2], corrected_text[j1:j2]))
+    return differences
 
 
 def preserve_protected_content(raw_text: str, corrected_text: str) -> str:
@@ -197,12 +212,11 @@ def preserve_protected_content(raw_text: str, corrected_text: str) -> str:
     """
     protected = _protected_spans(raw_text)
     chunks: list[str] = []
-    for tag, i1, i2, j1, j2 in SequenceMatcher(
-        None, raw_text, corrected_text, autojunk=False
-    ).get_opcodes():
+    matcher = SequenceMatcher(None, raw_text, corrected_text, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
         before = raw_text[i1:i2]
         after = corrected_text[j1:j2]
-        changes_lines = any(char in before or char in after for char in "\r\n")
+        changes_lines = "\r" in before or "\r" in after or "\n" in before or "\n" in after
         if tag == "equal" or changes_lines or _overlaps_protected(i1, i2, protected):
             chunks.append(raw_text[i1:i2])
         else:
@@ -225,11 +239,12 @@ def _apply_text_changes(
             "Nội dung chỉnh sửa đã thêm, xóa hoặc đổi dấu xuống dòng. "
             "Hãy giữ nguyên các dòng OCR và chỉ sửa nội dung trong từng dòng."
         )
+    # re.split keeps the separators: even indexes hold line contents and odd
+    # indexes hold the line breaks between them.
     offset = 0
     for index in range(0, len(raw_lines), 2):
-        for local_start, local_end, old_text, new_text in _text_diff(
-            raw_lines[index], corrected_lines[index]
-        ):
+        line_differences = _text_diff(raw_lines[index], corrected_lines[index])
+        for local_start, local_end, old_text, new_text in line_differences:
             start, end = _locate_replacement(
                 markdown, raw_text, offset + local_start, offset + local_end, old_text
             )
@@ -246,9 +261,14 @@ def _render_changes(
     edits: list[tuple[int, int, str, str]],
     literal_spans: set[tuple[int, int]] | None = None,
 ) -> MarkdownReview:
-    literal_spans = literal_spans or set()
-    ordered = sorted(edits, key=lambda edit: edit[0])
-    for previous, current in zip(ordered, ordered[1:]):
+    if not literal_spans:
+        literal_spans = set()
+
+    # Sort edits by their start position.
+    ordered = sorted(edits, key=_edit_start)
+    for index in range(1, len(ordered)):
+        previous = ordered[index - 1]
+        current = ordered[index]
         if previous[1] > current[0]:
             raise MarkdownMappingError("LLM corrections overlap in the OCR Markdown source.")
 
@@ -256,7 +276,7 @@ def _render_changes(
     changes: list[MarkdownChange] = []
     offset = 0
     for start, end, old_text, new_text in ordered:
-        safe_text = new_text if (start, end) in literal_spans else _escape_markdown_text(new_text)
+        safe_text = _safe_replacement_text(start, end, new_text, literal_spans)
         final_start = start + offset
         changes.append(
             MarkdownChange(
@@ -270,10 +290,27 @@ def _render_changes(
         )
         offset += len(safe_text) - (end - start)
 
+    # Apply edits from the end backwards so earlier positions stay valid.
     for start, end, _, new_text in reversed(ordered):
-        safe_text = new_text if (start, end) in literal_spans else _escape_markdown_text(new_text)
+        safe_text = _safe_replacement_text(start, end, new_text, literal_spans)
         llm_markdown = llm_markdown[:start] + safe_text + llm_markdown[end:]
     return MarkdownReview(markdown, llm_markdown, changes)
+
+
+def _edit_start(edit: tuple[int, int, str, str]) -> int:
+    return edit[0]
+
+
+def _safe_replacement_text(
+    start: int,
+    end: int,
+    new_text: str,
+    literal_spans: set[tuple[int, int]],
+) -> str:
+    """Formula edits are inserted as they are; other text is escaped for Markdown."""
+    if (start, end) in literal_spans:
+        return new_text
+    return _escape_markdown_text(new_text)
 
 
 def build_markdown_review(
@@ -303,29 +340,46 @@ def build_manual_markdown_review(
     if len(original) != len(approved):
         raise MarkdownMappingError("Keep the existing formulas and their delimiters; edit only formula contents.")
     markdown_formulas = _formula_matches(raw_markdown)
-    if original and [m.group() for m in original] != [m.group() for m in markdown_formulas]:
-        raise MarkdownMappingError("OCR formulas do not align with Markdown; cannot safely map manual formula edits.")
+    if original:
+        original_texts = [match.group() for match in original]
+        markdown_texts = [match.group() for match in markdown_formulas]
+        if original_texts != markdown_texts:
+            raise MarkdownMappingError("OCR formulas do not align with Markdown; cannot safely map manual formula edits.")
+
+    # Put the original formulas back into the approved text so the prose can be
+    # mapped on its own; formula edits are collected separately.
+    # Walk backwards so earlier positions in `prose` stay valid.
     prose = approved_text
     formula_edits: list[tuple[int, int, str, str]] = []
-    for old, new, md in reversed(list(zip(original, approved, markdown_formulas))):
-        if old.group().startswith('$$') != new.group().startswith('$$'):
+    formula_triples = list(zip(original, approved, markdown_formulas))
+    for old, new, md in reversed(formula_triples):
+        old_is_display = old.group().startswith('$$')
+        new_is_display = new.group().startswith('$$')
+        if old_is_display != new_is_display:
             raise MarkdownMappingError("Keep the formula's original inline/display delimiters.")
         if old.group() != new.group():
             formula_edits.append((md.start(), md.end(), old.group(), new.group()))
         prose = prose[:new.start()] + old.group() + prose[new.end():]
+
     mapped = _apply_text_changes(raw_markdown, raw_text, prose)
-    edits = [(c.before_start, c.before_end, c.before, c.after) for c in mapped.llm_changes]
-    return _render_changes(raw_markdown, edits + formula_edits,
-                           {(start, end) for start, end, _, _ in formula_edits})
+    edits: list[tuple[int, int, str, str]] = []
+    for change in mapped.llm_changes:
+        edits.append((change.before_start, change.before_end, change.before, change.after))
+
+    formula_spans: set[tuple[int, int]] = set()
+    for start, end, _, _ in formula_edits:
+        formula_spans.add((start, end))
+
+    return _render_changes(raw_markdown, edits + formula_edits, formula_spans)
 
 
 def build_human_markdown_review(before: str, approved: str) -> MarkdownReview:
     """Human-reviewed Markdown is authoritative; LLM restrictions do not apply."""
-    changes = [
-        MarkdownChange(j1, j2, before[i1:i2], approved[j1:j2], i1, i2)
-        for tag, i1, i2, j1, j2 in SequenceMatcher(None, before, approved, autojunk=False).get_opcodes()
-        if tag != "equal"
-    ]
+    changes: list[MarkdownChange] = []
+    matcher = SequenceMatcher(None, before, approved, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag != "equal":
+            changes.append(MarkdownChange(j1, j2, before[i1:i2], approved[j1:j2], i1, i2))
     return MarkdownReview(before, approved, changes)
 
 
@@ -345,9 +399,12 @@ def shift_llm_changes(
                 replaced_by_user = True
                 break
             if manual_change.before_end <= start:
-                delta += (manual_change.end - manual_change.start) - (
-                    manual_change.before_end - manual_change.before_start
-                )
+                new_length = manual_change.end - manual_change.start
+                old_length = manual_change.before_end - manual_change.before_start
+                delta += new_length - old_length
         if not replaced_by_user:
-            shifted.append({**model_change, "start": start + delta, "end": end + delta})
+            moved_change = dict(model_change)
+            moved_change["start"] = start + delta
+            moved_change["end"] = end + delta
+            shifted.append(moved_change)
     return shifted

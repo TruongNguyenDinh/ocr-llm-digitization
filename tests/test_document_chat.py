@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 from fastapi.testclient import TestClient
 from fastapi import HTTPException
-from backend.llm.document_chat import MAX_CHAT_CONTEXT_BYTES, chat_context_bytes, chat_with_document
+from backend.llm.document_chat import MAX_CHAT_CONTEXT_BYTES, MAX_QUESTION_BYTES, chat_context_bytes, chat_with_document
 
 
 class DocumentChatTests(unittest.TestCase):
@@ -40,6 +40,24 @@ class DocumentChatTests(unittest.TestCase):
         model = Mock(model='qwen3:8b')
         with self.assertRaises(ValueError):
             chat_with_document('A', ['Văn bản'], [], model)
+        model.chat.assert_not_called()
+
+    def test_long_conversation_keeps_working(self):
+        model = Mock(model='qwen3:8b')
+        model.chat.return_value = 'Trả lời. ' * 200
+        pages = [f'Trang {n}. Quy định về hỗ trợ doanh nghiệp và hộ kinh doanh. ' * 80 for n in range(1, 40)]
+        history = []
+        for turn in range(30):
+            history += [{'role': 'user', 'content': f'Câu hỏi số {turn} về mức hỗ trợ doanh nghiệp? ' * 12}]
+            answer, _name, used = chat_with_document('A', pages, history, model)
+            self.assertLessEqual(used, MAX_CHAT_CONTEXT_BYTES)
+            history.append({'role': 'assistant', 'content': answer})
+
+    def test_too_long_question_is_rejected_without_calling_model(self):
+        model = Mock(model='qwen3:8b')
+        question = 'ạ' * (MAX_QUESTION_BYTES // 3 + 1)
+        with self.assertRaises(ValueError):
+            chat_with_document('A', ['Văn bản'], [{'role': 'user', 'content': question}], model)
         model.chat.assert_not_called()
 
     def test_question_is_required_before_calling_model(self):

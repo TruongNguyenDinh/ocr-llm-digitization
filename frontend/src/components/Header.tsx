@@ -70,7 +70,8 @@ export function Header({ activePage, onNavigate }: HeaderProps) {
 }
 
 function formatPercent(value: number | null | undefined): string {
-  return value === null || value === undefined ? '--' : `${Math.round(value)}%`
+  if (value === null || value === undefined) return '--'
+  return `${Math.round(value)}%`
 }
 
 function Resource({ label, value, title }: { label: string; value: string; title: string }) {

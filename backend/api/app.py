@@ -101,7 +101,17 @@ class ReviewPreviewRequest(BaseModel):
 
 
 def _safe_document_name(document_name: str) -> bool:
-    return bool(re.fullmatch(r"[\w.-]{1,120}", document_name, flags=re.UNICODE)) and document_name not in {".", ".."}
+    if document_name in {".", ".."}:
+        return False
+    # Only letters, digits, "_", "." and "-", at most 120 characters.
+    match = re.fullmatch(r"[\w.-]{1,120}", document_name, flags=re.UNICODE)
+    return match is not None
+
+
+def _utf16_offset(text: str, position: int) -> int:
+    """Return how many UTF-16 code units come before `position` in `text`."""
+    # Every UTF-16 code unit is 2 bytes.
+    return len(text[:position].encode("utf-16-le")) // 2
 
 
 def _browser_change_spans(markdown: str, changes: list[dict[str, int | str]]) -> list[dict[str, int | str]]:
@@ -110,11 +120,10 @@ def _browser_change_spans(markdown: str, changes: list[dict[str, int | str]]) ->
     for change in changes:
         start = int(change["start"])
         end = int(change["end"])
-        converted.append({
-            **change,
-            "start": len(markdown[:start].encode("utf-16-le")) // 2,
-            "end": len(markdown[:end].encode("utf-16-le")) // 2,
-        })
+        browser_change = dict(change)
+        browser_change["start"] = _utf16_offset(markdown, start)
+        browser_change["end"] = _utf16_offset(markdown, end)
+        converted.append(browser_change)
     return converted
 
 
@@ -168,11 +177,12 @@ allowed_origins = {
     "http://localhost:5173",
     "http://127.0.0.1:5173",
 }
-allowed_origins.update(
-    origin.strip()
-    for origin in os.getenv("FRONTEND_ORIGINS", "").split(",")
-    if origin.strip()
-)
+# Extra origins can be given as a comma-separated list, for example
+# FRONTEND_ORIGINS="http://192.168.1.10:5173,http://my-pc:5173".
+for origin in os.getenv("FRONTEND_ORIGINS", "").split(","):
+    origin = origin.strip()
+    if origin:
+        allowed_origins.add(origin)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=sorted(allowed_origins),
@@ -230,6 +240,47 @@ def _utc_timestamp() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _handle_worker_event(job_id: str, document_name: str, event: dict[str, Any]) -> str | None:
+    """Update the job from one OCR_EVENT sent by the worker.
+
+    Returns the error message when the event reports a failure, otherwise None.
+    """
+    now = _utc_timestamp()
+    stage = event.get("stage")
+    snapshot = job_store.get(job_id)
+
+    changes: dict[str, Any] = {"last_activity_at": now}
+    if isinstance(stage, str) and stage:
+        changes["stage"] = stage
+        changes["stage_message"] = str(event.get("message") or stage)
+        if snapshot is None or snapshot.stage != stage:
+            changes["stage_started_at"] = now
+    if isinstance(event.get("page_number"), int):
+        changes["current_page"] = event["page_number"]
+    if event.get("event") == "page_completed":
+        changes["current_page"] = event.get("page_number")
+    if changes:
+        job_store.update_if_active(job_id, **changes)
+
+    event_name = event.get("event")
+    if event_name == "processing_started":
+        job_store.update_if_active(
+            job_id,
+            document_name=event.get("document_name", document_name),
+            completed_pages=0,
+            total_pages=event.get("total"),
+        )
+    elif event_name == "page_completed":
+        job_store.update_if_active(
+            job_id,
+            completed_pages=event.get("completed", 0),
+            total_pages=event.get("total"),
+        )
+    elif event_name == "failed":
+        return str(event.get("error") or "PaddleOCR-VL failed.")
+    return None
+
+
 def _run_ocr_job(job_id: str, source_path: Path, document_name: str) -> None:
     process: subprocess.Popen[str] | None = None
     try:
@@ -274,51 +325,28 @@ def _run_ocr_job(job_id: str, source_path: Path, document_name: str) -> None:
         if should_cancel:
             _terminate_job_process(process)
 
+        # Read the worker output line by line while it runs.
         failure_message: str | None = None
         assert process.stdout is not None
         for line in process.stdout:
             if not line.startswith("OCR_EVENT:"):
+                # Any other line is a log message from Paddle or the worker.
                 diagnostic_line = line.strip()
                 if diagnostic_line:
                     job_store.add_diagnostic(job_id, diagnostic_line[:500])
                     job_store.update_if_active(job_id, last_activity_at=_utc_timestamp())
                 continue
+
             try:
                 event = json.loads(line[len("OCR_EVENT:"):])
             except (ValueError, TypeError):
                 continue
             if not isinstance(event, dict):
                 continue
-            now = _utc_timestamp()
-            stage = event.get("stage")
-            snapshot = job_store.get(job_id)
-            changes: dict[str, Any] = {"last_activity_at": now}
-            if isinstance(stage, str) and stage:
-                changes["stage"] = stage
-                changes["stage_message"] = str(event.get("message") or stage)
-                if snapshot is None or snapshot.stage != stage:
-                    changes["stage_started_at"] = now
-            if isinstance(event.get("page_number"), int):
-                changes["current_page"] = event["page_number"]
-            if event.get("event") == "page_completed":
-                changes["current_page"] = event.get("page_number")
-            if changes:
-                job_store.update_if_active(job_id, **changes)
-            if event.get("event") == "processing_started":
-                job_store.update_if_active(
-                    job_id,
-                    document_name=event.get("document_name", document_name),
-                    completed_pages=0,
-                    total_pages=event.get("total"),
-                )
-            elif event.get("event") == "page_completed":
-                job_store.update_if_active(
-                    job_id,
-                    completed_pages=event.get("completed", 0),
-                    total_pages=event.get("total"),
-                )
-            elif event.get("event") == "failed":
-                failure_message = str(event.get("error") or "PaddleOCR-VL failed.")
+
+            event_failure = _handle_worker_event(job_id, document_name, event)
+            if event_failure is not None:
+                failure_message = event_failure
 
         return_code = process.wait()
         with _process_lock:
@@ -402,7 +430,10 @@ def _cancel_ocr_job(job_id: str) -> dict[str, Any]:
             stage_message="OCR đã bị dừng theo yêu cầu.",
             stage_started_at=_utc_timestamp(), last_activity_at=_utc_timestamp(),
         )
-        future_cancelled = future.cancel() if future is not None else False
+        # cancel() only succeeds if the job is still waiting in the queue.
+        future_cancelled = False
+        if future is not None:
+            future_cancelled = future.cancel()
         if future_cancelled:
             _job_futures.pop(job_id, None)
             _job_sources.pop(job_id, None)
@@ -447,7 +478,11 @@ async def create_ocr_job(file: UploadFile = File(...)) -> dict[str, str]:
         source_path = Path(temp_name)
         size = 0
         with os.fdopen(descriptor, "wb") as destination:
-            while chunk := await file.read(1024 * 1024):
+            # Copy the upload in 1 MiB chunks so a large file never fills memory.
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
                 size += len(chunk)
                 if size > MAX_UPLOAD_BYTES:
                     raise HTTPException(
@@ -592,7 +627,9 @@ def finalize_llm_review(review_id: str, request: FinalizeReviewRequest,
     except MarkdownMappingError as exc:
         raise HTTPException(status_code=422, detail=f"Could not preserve Markdown structure: {exc}") from exc
 
-    user_id = os.environ.get("DIGITIZATION_USER_ID", "local_user").strip() or "local_user"
+    user_id = os.environ.get("DIGITIZATION_USER_ID", "local_user").strip()
+    if not user_id:
+        user_id = "local_user"
     try:
         result = finalize_review(
             review_id,
@@ -674,5 +711,7 @@ def get_document_asset(document_name: str, asset_path: str) -> FileResponse:
         raise HTTPException(status_code=404, detail="Document asset not found.")
     if not target.is_file():
         raise HTTPException(status_code=404, detail="Document asset not found.")
-    media_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+    media_type, _encoding = mimetypes.guess_type(target.name)
+    if not media_type:
+        media_type = "application/octet-stream"
     return FileResponse(target, media_type=media_type)
