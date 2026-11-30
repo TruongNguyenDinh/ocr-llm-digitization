@@ -17,7 +17,7 @@ from .document_index import split_markdown_pages
 from .embedding_client import OllamaEmbeddingClient
 from .ollama_client import OllamaClient, OllamaError
 from .prompts import LIBRARY_ANSWER_SYSTEM_PROMPT, SEARCH_QUERY_SYSTEM_PROMPT
-from .vector_store import LocalPassageIndex, ScoredPassage
+from .vector_store import LocalPassageIndex
 
 _STRING_LIST_SCHEMA = {"type": "array", "items": {"type": "string"}}
 _EXTRACTION_SCHEMA = {
@@ -207,6 +207,52 @@ def _document_display_name(row: dict[str, Any], document_id: str) -> str:
     return str(source.parent.name or source.stem)
 
 
+# A document is shown only if its best passage is within this cosine distance of the
+# best document. Chosen on 44 evaluation questions: the right document is always kept
+# and on average 0.07 unrelated documents remain (test/eval_v2/analyze_filter.py).
+RELEVANCE_MARGIN = 0.05
+# Without embeddings (index not built yet), keep documents whose keyword score is at
+# least this share of the best keyword score.
+KEYWORD_ONLY_SHARE = 0.6
+# Standard constant of Reciprocal Rank Fusion.
+RRF_K = 60
+
+
+def _relevant_documents(document_cosine: dict[str, float],
+                        candidates: dict[tuple[str, int, int, str], tuple[str, float, float]]) -> set[str]:
+    """Documents close enough to the best match to be shown to the user."""
+    if document_cosine:
+        best = max(document_cosine.values())
+        relevant = set()
+        for document_id, cosine in document_cosine.items():
+            if cosine >= best - RELEVANCE_MARGIN:
+                relevant.add(document_id)
+        return relevant
+
+    # Fallback without vectors: compare keyword scores instead.
+    best_keyword: dict[str, float] = {}
+    for key, value in candidates.items():
+        document_id = key[0]
+        best_keyword[document_id] = max(best_keyword.get(document_id, 0.0), value[2])
+    if not best_keyword:
+        return set()
+    top = max(best_keyword.values())
+    relevant = set()
+    for document_id, score in best_keyword.items():
+        if score > 0 and score >= KEYWORD_ONLY_SHARE * top:
+            relevant.add(document_id)
+    return relevant
+
+
+def _ranks(candidates, score_of) -> dict:
+    """Rank of every candidate passage (1 = best) by the given score."""
+    ordered = sorted(candidates.items(), key=lambda item: -score_of(item[0], item[1]))
+    ranks = {}
+    for position, (key, _value) in enumerate(ordered, start=1):
+        ranks[key] = position
+    return ranks
+
+
 def _result_sort_key(result: SearchResult) -> tuple[float, str, int]:
     # Highest score first, then by document name, then by page number.
     return (-result.score, result.document_name.casefold(), result.page_number)
@@ -265,28 +311,37 @@ class LibrarySearchService:
                 full_text = " ".join(_normalize(document_text).split())
                 if _matches_any(entity_patterns, full_text):
                     entity_documents[document_id] = row
-            documents = entity_documents
+            # If no document mentions the "entity", the model most likely extracted a
+            # generic phrase (e.g. "cơ quan xây dựng") rather than a real name. Ignore
+            # the filter then, instead of returning nothing.
+            if entity_documents:
+                documents = entity_documents
+            else:
+                entity_patterns = []
 
         # Step 2: vector (semantic) search.
         # Each candidate passage is stored as:
         #   key   = (document_id, page_number, chunk_index, content_hash)
         #   value = (text, vector_score, lexical_score)
-        vector_results: list[ScoredPassage] = []
+        # The cosine of EVERY passage is kept (no threshold): it tells how relevant
+        # each document is, which Step 5 uses to drop unrelated documents.
+        candidates: dict[tuple[str, int, int, str], tuple[str, float, float]] = {}
+        passage_cosine: dict[tuple[str, int, int, str], float] = {}
+        document_cosine: dict[str, float] = {}
         if indexed_document_ids and documents and self.vector_index.count():
             vector = self.embedder.embed([extracted.enriched_query])[0]
-            vector_results = self.vector_index.search(
-                vector, limit=self.vector_index.count(), score_threshold=self.vector_score_threshold)
-
-        candidates: dict[tuple[str, int, int, str], tuple[str, float, float]] = {}
-        for item in vector_results:
-            if item.document_id not in documents:
-                continue
-            if item.document_id not in indexed_document_ids:
-                continue
-            if item.score < self.vector_score_threshold:
-                continue
-            key = (item.document_id, item.page_number, item.chunk_index, item.content_hash)
-            candidates[key] = (item.text, item.score, 0.0)
+            all_hits = self.vector_index.search(vector, limit=self.vector_index.count(), score_threshold=None)
+            for item in all_hits:
+                if item.document_id not in documents:
+                    continue
+                if item.document_id not in indexed_document_ids:
+                    continue
+                key = (item.document_id, item.page_number, item.chunk_index, item.content_hash)
+                passage_cosine[key] = item.score
+                best_so_far = document_cosine.get(item.document_id, -1.0)
+                document_cosine[item.document_id] = max(best_so_far, item.score)
+                if item.score >= self.vector_score_threshold:
+                    candidates[key] = (item.text, item.score, 0.0)
 
         # Step 3: keyword (lexical) search.
         query_terms = set(_terms(" ".join([extracted.original_query, extracted.enriched_query])))
@@ -367,15 +422,26 @@ class LibrarySearchService:
                         intro_texts.append(item.text)
                     candidates[key] = ("\n\n".join(intro_texts), 0.0, document_scores[document_id])
 
-        # Step 5: build the sorted result list.
+        # Step 5: keep only documents that are really about the question.
+        allowed_documents = _relevant_documents(document_cosine, candidates)
+
+        # Step 6: rank passages by Reciprocal Rank Fusion (RRF) of the vector rank and
+        # the keyword rank. Adding the raw scores does not work: keyword scores
+        # (often 10-30) are far larger than cosine scores (below 1).
+        vector_rank = _ranks(candidates, lambda key, value: passage_cosine.get(key, value[1]))
+        keyword_rank = _ranks(candidates, lambda key, value: value[2])
         results = []
         for key, value in candidates.items():
             document_id, page_number, _chunk, _hash = key
-            text, vector_score, lexical_score = value
+            if document_id not in allowed_documents:
+                continue
+            text, _vector_score, lexical_score = value
+            score = 1 / (RRF_K + vector_rank[key])
+            if lexical_score > 0:
+                score += 1 / (RRF_K + keyword_rank[key])
             row = documents[document_id]
             name = _document_display_name(row, document_id)
-            results.append(SearchResult(document_id, name, page_number, text,
-                                        vector_score + lexical_score))
+            results.append(SearchResult(document_id, name, page_number, text, score))
         results.sort(key=_result_sort_key)
         if documents_only:
             unique: dict[str, SearchResult] = {}
