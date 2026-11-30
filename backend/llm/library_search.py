@@ -109,6 +109,8 @@ class GroundedAnswer:
     citations: list[SearchResult]
     model: str
     context_used_bytes: int
+    # False when the model judged that the passages do not cover the question.
+    found: bool = True
 
 
 def _clean_extracted(values: Any, question: str) -> list[str]:
@@ -444,16 +446,21 @@ class LibrarySearchService:
             results.append(SearchResult(document_id, name, page_number, text, score))
         results.sort(key=_result_sort_key)
         if documents_only:
-            unique: dict[str, SearchResult] = {}
-            for result in results:
-                if result.document_id not in unique:
-                    unique[result.document_id] = SearchResult(result.document_id, result.document_name,
-                                                             1, "", result.score)
-            results = list(unique.values())
+            results = unique_documents(results)
         page = max(0, page)
         page_size = max(1, page_size)
         start = page * page_size
         return SearchPage(results[start:start + page_size], len(results), page, page_size, extracted)
+
+
+def unique_documents(results: Sequence[SearchResult]) -> list[SearchResult]:
+    """One entry per document, in ranking order, without passage text (a document link)."""
+    unique: dict[str, SearchResult] = {}
+    for result in results:
+        if result.document_id not in unique:
+            unique[result.document_id] = SearchResult(result.document_id, result.document_name,
+                                                     1, "", result.score)
+    return list(unique.values())
 
 
 def introduce_library_results(question: str, total: int, client: OllamaClient) -> str:
@@ -499,11 +506,42 @@ def answer_library_question(question: str, citations: Sequence[SearchResult],
         return GroundedAnswer("Chưa tìm thấy tài liệu có căn cứ phù hợp để trả lời câu hỏi này.", [],
                               getattr(client, "model", ""), 0)
     model = client or OllamaClient()
-    answer = model.chat([
+    reply = model.chat([
         {"role": "system", "content": f"{LIBRARY_ANSWER_SYSTEM_PROMPT}\n<NGUON>\n" +
          "\n\n".join(context_parts) + "\n</NGUON>"},
         {"role": "user", "content": question},
-    ], num_ctx=LLM_NUM_CTX)
-    if not answer.strip():
+    ], _ANSWER_SCHEMA, num_ctx=LLM_NUM_CTX)
+    answer, found = _parse_answer(reply)
+    if not answer:
         raise ValueError("Model trả về nội dung trống. Vui lòng thử lại.")
-    return GroundedAnswer(answer, included, model.model, used)
+    return GroundedAnswer(answer, included, model.model, used, found)
+
+
+_ANSWER_SCHEMA = {
+    "type": "object",
+    "properties": {"found": {"type": "boolean"}, "answer": {"type": "string"}},
+    "required": ["found", "answer"],
+}
+
+
+def _parse_answer(reply: str) -> tuple[str, bool]:
+    """Read {"found", "answer"}; a plain-text reply counts as a found answer."""
+    try:
+        data = json.loads(reply)
+    except json.JSONDecodeError:
+        return _strip_source_tags(reply), True
+    if not isinstance(data, dict):
+        return _strip_source_tags(reply), True
+    found = data.get("found", True)
+    return _strip_source_tags(str(data.get("answer", ""))), found is not False
+
+
+# "[thạch_sanh, trang 3]" or "[Tài liệu: thạch_sanh, trang 3]", with the separators around it.
+_SOURCE_TAG = re.compile(r"[ \t]*,?[ \t]*\[[^\[\]\n]*\btrang\s+\d+[^\[\]\n]*\]")
+
+
+def _strip_source_tags(answer: str) -> str:
+    """Remove page citations: the interface already shows a link to each document."""
+    text = _SOURCE_TAG.sub("", answer)
+    text = re.sub(r"[ \t]+([.,;:!?])", r"\1", text)
+    return text.strip()
