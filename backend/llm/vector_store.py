@@ -43,17 +43,29 @@ class LocalPassageIndex:
         identity = f"{document_id}:{passage.page_number}:{passage.chunk_index}:{passage.content_hash}"
         return str(uuid5(NAMESPACE_URL, identity))
 
+    @staticmethod
+    def _document_filter(document_id: str) -> models.Filter:
+        """A Qdrant filter that selects only the points of one document."""
+        condition = models.FieldCondition(key="document_id", match=models.MatchValue(value=document_id))
+        return models.Filter(must=[condition])
+
     def upsert_document(self, document_id: str, passages: list[tuple[Passage, list[float]]]) -> None:
-        self.client.delete(self.collection_name, points_selector=models.FilterSelector(
-            filter=models.Filter(must=[models.FieldCondition(
-                key="document_id", match=models.MatchValue(value=document_id))])), wait=True)
+        # Remove the old passages of this document first, then add the new ones.
+        self.delete_document(document_id)
         if passages:
-            points = [models.PointStruct(
-                id=self._point_id(document_id, passage), vector=vector,
-                payload={"document_id": document_id, "page_number": passage.page_number,
-                         "chunk_index": passage.chunk_index, "text": passage.text,
-                         "content_hash": passage.content_hash},
-            ) for passage, vector in passages]
+            points = []
+            for passage, vector in passages:
+                points.append(models.PointStruct(
+                    id=self._point_id(document_id, passage),
+                    vector=vector,
+                    payload={
+                        "document_id": document_id,
+                        "page_number": passage.page_number,
+                        "chunk_index": passage.chunk_index,
+                        "text": passage.text,
+                        "content_hash": passage.content_hash,
+                    },
+                ))
             self.client.upsert(self.collection_name, points, wait=True)
 
     def search(self, vector: list[float], *, document_id: str | None = None,
@@ -61,22 +73,25 @@ class LocalPassageIndex:
                score_threshold: float | None = None) -> list[ScoredPassage]:
         query_filter = None
         if document_id is not None:
-            query_filter = models.Filter(must=[models.FieldCondition(
-                key="document_id", match=models.MatchValue(value=document_id))])
+            query_filter = self._document_filter(document_id)
         result = self.client.query_points(self.collection_name, query=vector, query_filter=query_filter,
                                           limit=max(1, limit), offset=max(0, offset), with_payload=True,
                                           score_threshold=score_threshold)
-        return [ScoredPassage(
-            document_id=str(point.payload["document_id"]),
-            page_number=int(point.payload["page_number"]),
-            chunk_index=int(point.payload["chunk_index"]), text=str(point.payload["text"]),
-            content_hash=str(point.payload["content_hash"]), score=float(point.score),
-        ) for point in result.points]
+        passages = []
+        for point in result.points:
+            passages.append(ScoredPassage(
+                document_id=str(point.payload["document_id"]),
+                page_number=int(point.payload["page_number"]),
+                chunk_index=int(point.payload["chunk_index"]),
+                text=str(point.payload["text"]),
+                content_hash=str(point.payload["content_hash"]),
+                score=float(point.score),
+            ))
+        return passages
 
     def delete_document(self, document_id: str) -> None:
-        self.client.delete(self.collection_name, points_selector=models.FilterSelector(
-            filter=models.Filter(must=[models.FieldCondition(
-                key="document_id", match=models.MatchValue(value=document_id))])), wait=True)
+        selector = models.FilterSelector(filter=self._document_filter(document_id))
+        self.client.delete(self.collection_name, points_selector=selector, wait=True)
 
     def reset(self) -> None:
         self.client.delete_collection(self.collection_name)
@@ -84,9 +99,11 @@ class LocalPassageIndex:
             size=self.vector_size, distance=models.Distance.COSINE))
 
     def count(self, document_id: str | None = None) -> int:
-        query_filter = None if document_id is None else models.Filter(must=[models.FieldCondition(
-            key="document_id", match=models.MatchValue(value=document_id))])
-        return int(self.client.count(self.collection_name, count_filter=query_filter, exact=True).count)
+        query_filter = None
+        if document_id is not None:
+            query_filter = self._document_filter(document_id)
+        result = self.client.count(self.collection_name, count_filter=query_filter, exact=True)
+        return int(result.count)
 
     def close(self) -> None:
         self.client.close()

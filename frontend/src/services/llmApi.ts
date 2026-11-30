@@ -124,6 +124,7 @@ export type FinalizeReviewResult = {
   created_at: string
 }
 
+/** Return the JSON body, or throw an Error with the API's "detail" message. */
 async function readResponse<T>(response: Response): Promise<T> {
   if (!response.ok) {
     const body = await response.json().catch(() => null) as { detail?: string } | null
@@ -165,13 +166,21 @@ export async function finalizeReview(
   const response = await fetch(`${apiBaseUrl}/api/llm/reviews/${encodeURIComponent(reviewId)}/finalize`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ content_format: 'markdown', source, approved_pages: approvedPages, edit_log: editLog, label_code: labelCode, display_name: displayName }),
+    body: JSON.stringify({
+      content_format: 'markdown',
+      source,
+      approved_pages: approvedPages,
+      edit_log: editLog,
+      label_code: labelCode,
+      display_name: displayName,
+    }),
   })
   return readResponse<FinalizeReviewResult>(response)
 }
 
 export async function getReviewLabels(): Promise<Record<string, string>> {
-  return readResponse<Record<string, string>>(await fetch(`${apiBaseUrl}/api/llm/labels`))
+  const response = await fetch(`${apiBaseUrl}/api/llm/labels`)
+  return readResponse<Record<string, string>>(response)
 }
 
 export function getReviewOriginalPageUrl(reviewId: string, pageId: string): string {

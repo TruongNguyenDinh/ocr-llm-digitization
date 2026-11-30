@@ -85,10 +85,20 @@ def _copy_markdown_assets(
     copied: set[Path] = set()
     rewritten: dict[str, str] = {}
     for markdown in approved_pages.values():
-        references = [(match, match.group(1), "markdown") for match in _MARKDOWN_LINK.finditer(markdown)]
-        references.extend((match, match.group(2), "html") for match in _HTML_IMAGE.finditer(markdown))
-        for match, raw_target, kind in references:
-            target_text = raw_target.strip().split(maxsplit=1)[0].strip("<>") if kind == "markdown" else raw_target.strip()
+        # Collect every file reference: Markdown links/images and HTML <img src="...">.
+        references: list[tuple[str, str]] = []
+        for match in _MARKDOWN_LINK.finditer(markdown):
+            references.append((match.group(1), "markdown"))
+        for match in _HTML_IMAGE.finditer(markdown):
+            references.append((match.group(2), "html"))
+
+        for raw_target, kind in references:
+            if kind == "markdown":
+                # A Markdown target may look like `<path> "title"`; keep only the path.
+                first_part = raw_target.strip().split(maxsplit=1)[0]
+                target_text = first_part.strip("<>")
+            else:
+                target_text = raw_target.strip()
             parsed = urlsplit(target_text)
             if parsed.scheme or parsed.netloc or not parsed.path:
                 continue
@@ -112,8 +122,12 @@ def _copy_markdown_assets(
                 parent = parent.parent
             if source.is_dir():
                 published_directories.append(target)
-                published_paths.extend(path for path in target.rglob("*") if path.is_file())
-                published_directories.extend(path for path in target.rglob("*") if path.is_dir())
+                for path in target.rglob("*"):
+                    if path.is_file():
+                        published_paths.append(path)
+                for path in target.rglob("*"):
+                    if path.is_dir():
+                        published_directories.append(path)
                 shutil.copytree(source, target)
             elif source.is_file():
                 published_paths.append(target)
@@ -157,15 +171,27 @@ def finalize_review(
         if approved_label_code not in labels:
             raise ValueError("Unknown approved label code")
         if approved_label_code != draft.metadata.label_code:
-            draft = replace(draft, metadata=replace(draft.metadata,
-                label_code=approved_label_code, label_name=labels[approved_label_code],
-                document_type=labels[approved_label_code]))
-            edit_log = [*edit_log, {
-                "actor": "user", "actor_name": safe_user_id,
-                "content_type": "classification", "operation": "replace",
-                "scope": "document", "timestamp": datetime.now(timezone.utc).isoformat(),
-                "before": asdict(original_metadata), "after": asdict(draft.metadata),
-            }]
+            # The user picked a different label: update the metadata and log the change.
+            label_name = labels[approved_label_code]
+            new_metadata = replace(
+                draft.metadata,
+                label_code=approved_label_code,
+                label_name=label_name,
+                document_type=label_name,
+            )
+            draft = replace(draft, metadata=new_metadata)
+
+            edit_log = list(edit_log)
+            edit_log.append({
+                "actor": "user",
+                "actor_name": safe_user_id,
+                "content_type": "classification",
+                "operation": "replace",
+                "scope": "document",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "before": asdict(original_metadata),
+                "after": asdict(draft.metadata),
+            })
     review_path = Path(draft.raw_document_dir) / "review.json"
     safe_label = _validate_component(draft.metadata.label_code, "label code")
     expected_page_ids = [page.page_id for page in draft.pages]
@@ -174,15 +200,19 @@ def finalize_review(
             "approved_pages must contain exactly these page IDs: "
             + ", ".join(expected_page_ids)
         )
-    if any(not isinstance(text, str) for text in approved_pages.values()):
-        raise TypeError("Every approved page value must be text")
+    for text in approved_pages.values():
+        if not isinstance(text, str):
+            raise TypeError("Every approved page value must be text")
     if chosen_output not in {None, "ocr", "llm"}:
         raise ValueError("chosen_output must be 'ocr', 'llm', or None")
 
     source_path = Path(draft.source_path)
     if not source_path.is_file():
         raise FileNotFoundError(f"Original source file is missing: {source_path}")
-    saved_name = (display_name or source_path.stem).strip()
+    if display_name:
+        saved_name = display_name.strip()
+    else:
+        saved_name = source_path.stem.strip()
     if not saved_name or len(saved_name) > 200:
         raise ValueError("Saved document name must contain 1 to 200 characters")
 
@@ -213,15 +243,19 @@ def finalize_review(
                 encoding="utf-8",
             )
             staged_review_context = staging_root / "review_context.json"
+            markdown_pages = []
+            for page in draft.markdown_pages or []:
+                markdown_pages.append(asdict(page))
+            review_context = {
+                "review_id": draft.review_id,
+                "markdown_pages": markdown_pages,
+                "approved_output": chosen_output or "llm",
+                "original_metadata": asdict(original_metadata),
+                "metadata": asdict(draft.metadata),
+                "edit_log": list(edit_log),
+            }
             staged_review_context.write_text(
-                json.dumps({
-                    "review_id": draft.review_id,
-                    "markdown_pages": [asdict(page) for page in (draft.markdown_pages or [])],
-                    "approved_output": chosen_output or "llm",
-                    "original_metadata": asdict(original_metadata),
-                    "metadata": asdict(draft.metadata),
-                    "edit_log": list(edit_log),
-                }, ensure_ascii=False, indent=2) + "\n",
+                json.dumps(review_context, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
 

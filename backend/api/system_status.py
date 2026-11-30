@@ -44,10 +44,14 @@ def _read_gpu_percent() -> float | None:
     except (FileNotFoundError, subprocess.SubprocessError):
         return None
 
+    # nvidia-smi prints one line per GPU; return the average utilization.
+    values = []
     try:
-        values = [
-            float(line.strip()) for line in result.stdout.splitlines() if line.strip()
-        ]
+        for line in result.stdout.splitlines():
+            if line.strip():
+                values.append(float(line.strip()))
     except ValueError:
         return None
-    return round(sum(values) / len(values), 1) if values else None
+    if not values:
+        return None
+    return round(sum(values) / len(values), 1)

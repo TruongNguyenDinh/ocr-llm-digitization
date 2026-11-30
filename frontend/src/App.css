@@ -168,15 +168,8 @@
 .chat-document { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: #879184; }
 .chat-new { flex: none; border: 0; border-radius: 15px; padding: 7px 11px; color: #315d45; background: #edf4ee; font-size: 12px; cursor: pointer; }
 .chat-new:disabled { opacity: .55; cursor: default; }
-.chat-context { flex: none; padding: 8px 10px; border: 1px solid #edf0eb; border-radius: 9px; background: #fbfcfa; color: #70796e; font-size: 11px; }
-.chat-context-label { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.chat-context-label strong { color: #4f7457; font-size: 11px; font-weight: 600; }
-.chat-context-track { height: 4px; margin-top: 6px; overflow: hidden; border-radius: 9px; background: #e9eee8; }
-.chat-context-track span { display: block; height: 100%; border-radius: inherit; background: #76a681; transition: width .2s ease; }
-.chat-context.near .chat-context-label strong { color: #a9742c; }
-.chat-context.near .chat-context-track span { background: #d9a64f; }
-.chat-context.exhausted .chat-context-label strong { color: #a54840; }
-.chat-context.exhausted .chat-context-track span { background: #c8665c; }
+.chat-question-length { margin: 0 0 6px; color: #a9742c; font-size: 11px; }
+.chat-question-length.too-long { color: #a54840; }
 .chat-messages { display: flex; flex: 1 1 150px; flex-direction: column; gap: 9px; min-height: 150px; max-height: 45vh; overflow-y: auto; padding: 12px 8px; border-radius: 13px; background: #fafbf9; }
 .chat-message { width: fit-content; max-width: 88%; margin: 0; padding: 9px 13px; border-radius: 17px 17px 17px 5px; background: #eef1ee; color: #263229; box-shadow: 0 1px 2px #18221a0b; }
 .chat-message.chat-user { align-self: flex-end; border-radius: 17px 17px 5px 17px; background: #dff1e3; }

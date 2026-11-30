@@ -32,10 +32,12 @@ type ReviewRenderBoundaryProps = { children: ReactNode; review: ReviewDraft; ope
 class MarkdownPreviewBoundary extends Component<MarkdownPreviewBoundaryProps, { error: Error | null; lastMarkdown: string }> {
   state = { error: null as Error | null, lastMarkdown: this.props.markdown }
 
+  // When the Markdown changes, clear the old error and try to render again.
   static getDerivedStateFromProps(props: Readonly<MarkdownPreviewBoundaryProps>, state: { error: Error | null; lastMarkdown: string }) {
-    return props.markdown !== state.lastMarkdown
-      ? { error: null, lastMarkdown: props.markdown }
-      : null
+    if (props.markdown !== state.lastMarkdown) {
+      return { error: null, lastMarkdown: props.markdown }
+    }
+    return null
   }
 
   static getDerivedStateFromError(error: Error) {
@@ -77,17 +79,31 @@ class ReviewRenderBoundary extends Component<ReviewRenderBoundaryProps, { error:
   render() {
     if (this.state.error) {
       if (!this.props.open) return null
-      const pages = Array.isArray(this.props.review.markdown_pages) ? this.props.review.markdown_pages : []
+
+      let pages: ReviewDraft['markdown_pages'] = []
+      if (Array.isArray(this.props.review.markdown_pages)) {
+        pages = this.props.review.markdown_pages
+      }
+
+      // Show the LLM Markdown as plain text, or the corrected plain text if
+      // there is no Markdown.
+      let pageArticles: ReactNode[]
+      if (pages.length) {
+        pageArticles = pages.map(page => <article key={page.page_id}>
+          <h3>{page.page_id.toUpperCase()}</h3>
+          <pre>{page.llm_markdown ?? ''}</pre>
+        </article>)
+      } else {
+        pageArticles = this.props.review.pages.map(page => <article key={page.page_id}>
+          <h3>{page.page_id.toUpperCase()}</h3>
+          <pre>{page.corrected_text ?? ''}</pre>
+        </article>)
+      }
+
       return <section className="review-render-fallback" role="alert">
         <h2>LLM đã hiệu đính xong, nhưng không thể dựng bản xem trước.</h2>
         <p>Nội dung LLM vẫn còn nguyên bên dưới; tải lại trang hoặc mở lại đối chiếu sau.</p>
-        {pages.length ? pages.map(page => <article key={page.page_id}>
-          <h3>{page.page_id.toUpperCase()}</h3>
-          <pre>{page.llm_markdown ?? ''}</pre>
-        </article>) : this.props.review.pages.map(page => <article key={page.page_id}>
-          <h3>{page.page_id.toUpperCase()}</h3>
-          <pre>{page.corrected_text ?? ''}</pre>
-        </article>)}
+        {pageArticles}
       </section>
     }
     return this.props.children
@@ -102,34 +118,73 @@ function createInitialPreview(review: ReviewDraft): ReviewPreviewPage[] {
   }))
 }
 
+/** Join ranges that overlap or touch, e.g. [0-3] and [2-5] become [0-5]. */
 function mergeRanges(ranges: TextRange[]): TextRange[] {
+  const nonEmpty = ranges.filter(range => range.end > range.start)
+  const sorted = nonEmpty.sort((a, b) => a.start - b.start)
   const merged: TextRange[] = []
-  for (const range of ranges.filter(r => r.end > r.start).sort((a, b) => a.start - b.start)) {
+  for (const range of sorted) {
     const previous = merged[merged.length - 1]
-    if (previous && range.start <= previous.end) previous.end = Math.max(previous.end, range.end)
-    else merged.push({ ...range })
+    if (previous && range.start <= previous.end) {
+      previous.end = Math.max(previous.end, range.end)
+    } else {
+      merged.push({ ...range })
+    }
   }
   return merged
 }
 
-function position(text: string, start: number, end: number) {
-  const point = (offset: number) => {
-    const prefix = text.slice(0, offset).split('\n')
-    return { line: prefix.length, column: Array.from(prefix[prefix.length - 1]).length + 1 }
-  }
-  const a = point(start), b = point(end)
-  return { start_offset: start, end_offset: end, start_line: a.line, start_column: a.column, end_line: b.line, end_column: b.column }
-}
-function operation(before: string, after: string): 'insert' | 'delete' | 'replace' {
-  return !before ? 'insert' : !after ? 'delete' : 'replace'
-}
-function describePosition(p?: ReturnType<typeof position>) {
-  return p ? `Dòng ${p.start_line}, cột ${p.start_column} → dòng ${p.end_line}, cột ${p.end_column} (offset ${p.start_offset}–${p.end_offset})` : 'Không có dữ liệu vị trí'
+/** Line and column (both starting at 1) of a character offset in the text. */
+function lineAndColumn(text: string, offset: number) {
+  const linesBefore = text.slice(0, offset).split('\n')
+  const lastLine = linesBefore[linesBefore.length - 1]
+  // Array.from counts characters such as emoji as one column.
+  return { line: linesBefore.length, column: Array.from(lastLine).length + 1 }
 }
 
+function position(text: string, start: number, end: number) {
+  const startPoint = lineAndColumn(text, start)
+  const endPoint = lineAndColumn(text, end)
+  return {
+    start_offset: start,
+    end_offset: end,
+    start_line: startPoint.line,
+    start_column: startPoint.column,
+    end_line: endPoint.line,
+    end_column: endPoint.column,
+  }
+}
+
+function operation(before: string, after: string): 'insert' | 'delete' | 'replace' {
+  if (!before) return 'insert'
+  if (!after) return 'delete'
+  return 'replace'
+}
+
+function describePosition(p?: ReturnType<typeof position>) {
+  if (!p) return 'Không có dữ liệu vị trí'
+  return `Dòng ${p.start_line}, cột ${p.start_column} → dòng ${p.end_line}, cột ${p.end_column} (offset ${p.start_offset}–${p.end_offset})`
+}
+
+/** Vietnamese label of an edit operation, shown in the edit history. */
+function operationLabel(value: ReviewEditLogEntry['operation']): string {
+  if (value === 'insert') return 'Thêm'
+  if (value === 'delete') return 'Xóa'
+  return 'Thay thế'
+}
+
+/** When the edit was made; LLM edits happened before the review and have no time. */
+function entryTime(entry: ReviewEditLogEntry): string {
+  if (entry.timestamp) return new Date(entry.timestamp).toLocaleString('vi-VN')
+  return 'LLM xử lý trước phiên duyệt (không có thời gian chi tiết)'
+}
+
+/** Compare two texts and find the one changed part between them. */
 function findSingleEdit(before: string, after: string): { start: number; end: number; inserted: string } {
+  // Skip the characters that are the same at the start...
   let start = 0
   while (start < before.length && start < after.length && before[start] === after[start]) start += 1
+  // ...and the characters that are the same at the end.
   let beforeEnd = before.length
   let afterEnd = after.length
   while (beforeEnd > start && afterEnd > start && before[beforeEnd - 1] === after[afterEnd - 1]) {
@@ -164,18 +219,36 @@ function HighlightedEditor({ value, label, onChange, disabled = false }: {
     spellCheck={false} />
 }
 
-  function moveRanges(ranges: TextRange[], start: number, end: number, insertedLength: number): TextRange[] {
-    const delta = insertedLength - (end - start)
-    return ranges.map((range) => {
-      if (range.end <= start) return range
-      if (range.start >= end && start !== end) return { start: range.start + delta, end: range.end + delta }
-      if (range.start >= start && start === end) return { start: range.start + delta, end: range.end + delta }
-      if (range.start < end && range.end > start) {
-        return { start: Math.min(range.start, start), end: Math.max(start + insertedLength, range.end + delta) }
-      }
-      return range
-    })
-  }
+/**
+ * Update highlight ranges after the text between `start` and `end` was
+ * replaced by `insertedLength` new characters.
+ */
+function moveRanges(ranges: TextRange[], start: number, end: number, insertedLength: number): TextRange[] {
+  // How much later text moves: positive when text was added, negative when removed.
+  const delta = insertedLength - (end - start)
+  const isInsertion = start === end
+  return ranges.map((range) => {
+    // Range is before the edit: unchanged.
+    if (range.end <= start) return range
+    // Range is after the edit: shift it.
+    if (range.start >= end && !isInsertion) return { start: range.start + delta, end: range.end + delta }
+    if (range.start >= start && isInsertion) return { start: range.start + delta, end: range.end + delta }
+    // Range overlaps the edit: grow it to cover the new text.
+    if (range.start < end && range.end > start) {
+      return { start: Math.min(range.start, start), end: Math.max(start + insertedLength, range.end + delta) }
+    }
+    return range
+  })
+}
+
+/** The part of each range inside [start, end), measured from `start`. */
+function rangesInside(ranges: TextRange[], start: number, end: number): TextRange[] {
+  const overlapping = ranges.filter((range) => range.end > start && range.start < end)
+  return overlapping.map((range) => ({
+    start: Math.max(0, range.start - start),
+    end: Math.min(end, range.end) - start,
+  }))
+}
 
 
 const PageEditor = memo(function PageEditor({ pageId, side, value, ranges, pendingFormula, updateText, onPending, onScroll }: {
@@ -186,14 +259,15 @@ const PageEditor = memo(function PageEditor({ pageId, side, value, ranges, pendi
 }) {
     const [fullMarkdown, setFullMarkdown] = useState(false)
     const formulas = useMemo(() => findFormulas(value), [value])
+
+    // The page is shown as: text editor, formula editor, text editor, formula editor, ...
     const elements: ReactNode[] = []
     let cursor = 0
     function textEditor(start: number, end: number, key: string) {
       if (start === end && formulas.length) return
       elements.push(<HighlightedEditor key={key} value={value.slice(start, end)}
         compact={formulas.length > 0} disabled={pendingFormula !== null}
-        ranges={ranges.filter((range) => range.end > start && range.start < end)
-          .map((range) => ({ start: Math.max(0, range.start - start), end: Math.min(end, range.end) - start }))}
+        ranges={rangesInside(ranges, start, end)}
         label={`Sửa văn bản ${side.toUpperCase()} ${pageId} ${key}`}
         onChange={(text) => { updateText(pageId, side, value.slice(0, start) + text + value.slice(end)) }}
         onScroll={() => onScroll(side)} />)
@@ -221,8 +295,104 @@ const PageEditor = memo(function PageEditor({ pageId, side, value, ranges, pendi
 function OriginalPage({ reviewId, pageId }: { reviewId: string; pageId: string }) {
   const [failed, setFailed] = useState(false)
   const [attempt, setAttempt] = useState(0)
-  return failed ? <div role="alert">Không tải được trang gốc. <button type="button" onClick={() => { setFailed(false); setAttempt(value => value + 1) }}>Thử lại</button></div>
-    : <img className="review-original-image" src={`${getReviewOriginalPageUrl(reviewId, pageId)}?attempt=${attempt}`} alt={`Tài liệu gốc ${pageId}`} onError={() => setFailed(true)} />
+
+  function retry() {
+    setFailed(false)
+    // A new "attempt" value changes the URL, so the browser loads the image again.
+    setAttempt(value => value + 1)
+  }
+
+  if (failed) {
+    return <div role="alert">Không tải được trang gốc. <button type="button" onClick={retry}>Thử lại</button></div>
+  }
+  const imageUrl = `${getReviewOriginalPageUrl(reviewId, pageId)}?attempt=${attempt}`
+  return <img className="review-original-image" src={imageUrl} alt={`Tài liệu gốc ${pageId}`} onError={() => setFailed(true)} />
+}
+
+// Display names for the label codes returned by the backend.
+const LABEL_DISPLAY_NAMES: Record<string, string> = {
+  letter: 'Thư',
+  document: 'Tài liệu',
+  official_letter: 'Công văn',
+  meeting_minutes: 'Biên bản',
+  book: 'Sách',
+  unclassified: 'Chưa phân loại',
+}
+
+/** Build the list of labels for the dropdown from the labels returned by the API. */
+function buildLabelOptions(value: Record<string, string>, currentCode: string, currentName: string): Record<string, string> {
+  const options: Record<string, string> = {}
+  for (const [code, name] of Object.entries(value)) {
+    if (code === '0') continue
+    options[code] = LABEL_DISPLAY_NAMES[name] ?? name
+  }
+  // Code "0" (unclassified) is only shown when the LLM chose it.
+  if (currentCode === '0') {
+    options['0'] = LABEL_DISPLAY_NAMES.unclassified
+  } else if (!options[currentCode]) {
+    options[currentCode] = currentName
+  }
+  return options
+}
+
+function createInitialTexts(review: ReviewDraft): Record<string, PageTextState> {
+  const texts: Record<string, PageTextState> = {}
+  for (const page of review.markdown_pages) {
+    texts[page.page_id] = { ocr: page.ocr_markdown, llm: page.llm_markdown }
+  }
+  return texts
+}
+
+type ManualHighlight = PageTextState & { ocrRanges: TextRange[]; llmRanges: TextRange[] }
+
+function createInitialHighlights(review: ReviewDraft): Record<string, ManualHighlight> {
+  const highlights: Record<string, ManualHighlight> = {}
+  for (const page of review.markdown_pages) {
+    highlights[page.page_id] = { ocr: page.ocr_markdown, llm: page.llm_markdown, ocrRanges: [], llmRanges: [] }
+  }
+  return highlights
+}
+
+/** One edit-log entry for every change the LLM made, so it appears in the history. */
+function buildLlmLog(review: ReviewDraft): ReviewEditLogEntry[] {
+  const log: ReviewEditLogEntry[] = []
+  for (const page of review.markdown_pages) {
+    for (const change of page.llm_changes) {
+      // The backend counts characters (code points); JavaScript strings count
+      // UTF-16 units. Convert the "before" offsets to JavaScript offsets.
+      const start = Array.from(page.ocr_markdown).slice(0, change.before_start ?? 0).join('').length
+      const end = Array.from(page.ocr_markdown).slice(0, change.before_end ?? 0).join('').length
+      const context = wordChange(page.ocr_markdown, page.llm_markdown, start, end, change.start, change.end)
+      log.push({
+        actor: 'llm',
+        actor_name: `${review.provider} / ${review.model}`,
+        content_type: 'text',
+        page_id: page.page_id,
+        source_side: 'llm',
+        timestamp: '',
+        before: context.before,
+        after: context.after,
+        mirrored_before: '',
+        mirrored_after: '',
+        operation: operation(change.before, change.after),
+        position_basis: 'Markdown OCR trước sửa / Markdown LLM sau sửa',
+        before_position: position(page.ocr_markdown, context.start, context.end),
+        after_position: position(page.llm_markdown, context.afterStart, context.afterEnd),
+        context_before: page.ocr_markdown.slice(Math.max(0, start - 40), end + 40),
+        context_after: page.llm_markdown.slice(Math.max(0, change.start - 40), change.end + 40),
+      })
+    }
+  }
+  return log
+}
+
+/** Distance from the top of the scroll container's content to the element. */
+function offsetTop(element: HTMLElement, container: HTMLElement): number {
+  return element.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop
+}
+
+function pageElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>('[data-page-id]'))
 }
 
 function ReviewModalContent({ open, review, documentName, isSaving, externalError, onCancel, onFinalize }: ReviewModalProps) {
@@ -238,17 +408,9 @@ function ReviewModalContent({ open, review, documentName, isSaving, externalErro
     try {
       const value = await getReviewLabels()
       if (!value || typeof value !== 'object' || Object.keys(value).length < 2) throw new Error('Empty labels')
+      // Ignore the answer if a newer request was started in the meantime.
       if (request === labelsRequest.current) {
-        const names: Record<string, string> = {
-          letter: 'Thư', document: 'Tài liệu', official_letter: 'Công văn',
-          meeting_minutes: 'Biên bản', book: 'Sách', unclassified: 'Chưa phân loại',
-        }
-        const next = Object.fromEntries(Object.entries(value)
-          .filter(([code]) => code !== '0')
-          .map(([code, name]) => [code, names[name] ?? name]))
-        if (review.metadata.label_code === '0') next['0'] = names.unclassified
-        else if (!next[review.metadata.label_code]) next[review.metadata.label_code] = review.metadata.label_name
-        setLabels(next)
+        setLabels(buildLabelOptions(value, review.metadata.label_code, review.metadata.label_name))
       }
     } catch {
       if (request === labelsRequest.current) setLabelsError('Không tải được danh sách phân loại. Bấm Tải lại danh sách để thử lại.')
@@ -261,32 +423,15 @@ function ReviewModalContent({ open, review, documentName, isSaving, externalErro
     return () => { labelsRequest.current += 1 }
   }, [open, reloadLabels])
   const classificationChanged = labelCode !== review.metadata.label_code
-  const [pageTexts, setPageTexts] = useState<Record<string, PageTextState>>(() => Object.fromEntries(
-    review.markdown_pages.map((page) => [page.page_id, { ocr: page.ocr_markdown, llm: page.llm_markdown }]),
-  ))
+  const [pageTexts, setPageTexts] = useState<Record<string, PageTextState>>(() => createInitialTexts(review))
   const pageTextsRef = useRef(pageTexts)
   const editLogRef = useRef<ReviewEditLogEntry[]>([])
   const auditGroup = useRef<{ key: string; source: string; target: string; logIndex: number } | null>(null)
   const pendingCommit = useRef<(() => boolean) | null>(null)
   const [previewPages, setPreviewPages] = useState<ReviewPreviewPage[]>(() => createInitialPreview(review))
   const [editLog, setEditLog] = useState<ReviewEditLogEntry[]>([])
-  const [manualHighlights, setManualHighlights] = useState<Record<string, PageTextState & { ocrRanges: TextRange[]; llmRanges: TextRange[] }>>(() =>
-    Object.fromEntries(review.markdown_pages.map((page) => [page.page_id, { ocr: page.ocr_markdown, llm: page.llm_markdown, ocrRanges: [], llmRanges: [] }])),
-  )
-  const llmLog = useMemo<ReviewEditLogEntry[]>(() => review.markdown_pages.flatMap(page => page.llm_changes.map(change => {
-    const start = Array.from(page.ocr_markdown).slice(0, change.before_start ?? 0).join('').length
-    const end = Array.from(page.ocr_markdown).slice(0, change.before_end ?? 0).join('').length
-    const context = wordChange(page.ocr_markdown, page.llm_markdown, start, end, change.start, change.end)
-    return { actor: 'llm', actor_name: `${review.provider} / ${review.model}`, content_type: 'text',
-      page_id: page.page_id, source_side: 'llm', timestamp: '', before: context.before, after: context.after,
-      mirrored_before: '', mirrored_after: '', operation: operation(change.before, change.after),
-      position_basis: 'Markdown OCR trước sửa / Markdown LLM sau sửa',
-      before_position: position(page.ocr_markdown, context.start, context.end),
-      after_position: position(page.llm_markdown, context.afterStart, context.afterEnd),
-      context_before: page.ocr_markdown.slice(Math.max(0, start - 40), end + 40),
-      context_after: page.llm_markdown.slice(Math.max(0, change.start - 40), change.end + 40),
-    }
-  })), [review])
+  const [manualHighlights, setManualHighlights] = useState<Record<string, ManualHighlight>>(() => createInitialHighlights(review))
+  const llmLog = useMemo<ReviewEditLogEntry[]>(() => buildLlmLog(review), [review])
   const [showLog, setShowLog] = useState(false)
   const [editing, setEditing] = useState(false)
   const [saveDialogOpen, setSaveDialogOpen] = useState(false)
@@ -303,37 +448,61 @@ function ReviewModalContent({ open, review, documentName, isSaving, externalErro
   const [error, setError] = useState<string | null>(null)
   const mirroredScroll = useRef(new WeakMap<HTMLElement, number>())
 
-  const previewById = Object.fromEntries(previewPages.map((page) => [page.page_id, page]))
-  const logByPage = (pageId: string, side: ReviewSource) => {
-    const highlight = manualHighlights[pageId]
-    return side === 'ocr' ? highlight.ocrRanges : highlight.llmRanges
+  const previewById: Record<string, ReviewPreviewPage> = {}
+  for (const page of previewPages) {
+    previewById[page.page_id] = page
   }
 
+  function logByPage(pageId: string, side: ReviewSource) {
+    const highlight = manualHighlights[pageId]
+    if (side === 'ocr') return highlight.ocrRanges
+    return highlight.llmRanges
+  }
+
+  /** Scroll `target` so it shows the same page, at the same relative position, as `source`. */
   function syncScroll(source: HTMLElement, target: HTMLElement | null) {
     if (!target) return
+    // Ignore the scroll event caused by our own previous sync of this column.
     const expected = mirroredScroll.current.get(source)
     mirroredScroll.current.delete(source)
     if (expected !== undefined && Math.abs(source.scrollTop - expected) < 1) return
+
     const sourceMax = source.scrollHeight - source.clientHeight
     if (sourceMax <= 0) return
     const targetMax = Math.max(0, target.scrollHeight - target.clientHeight)
+
+    // Default: scroll to the same percentage of the whole column.
     let next = source.scrollTop / sourceMax * targetMax
-    const pages = Array.from(source.querySelectorAll<HTMLElement>('[data-page-id]'))
-    const top = (element: HTMLElement, container: HTMLElement) => element.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop
-    const index = Math.max(0, pages.findLastIndex(page => top(page, source) <= source.scrollTop + 1))
+
+    // Better: find the page at the top of the source column...
+    const pages = pageElements(source)
+    const lastVisibleIndex = pages.findLastIndex(page => offsetTop(page, source) <= source.scrollTop + 1)
+    const index = Math.max(0, lastVisibleIndex)
     const page = pages[index]
-    const targetPage = page && Array.from(target.querySelectorAll<HTMLElement>('[data-page-id]')).find(item => item.dataset.pageId === page.dataset.pageId)
+    let targetPage: HTMLElement | undefined
+    if (page) {
+      targetPage = pageElements(target).find(item => item.dataset.pageId === page.dataset.pageId)
+    }
+
+    // ...and scroll to the same place inside the same page of the target column.
     if (page && targetPage) {
-      const pageTop = top(page, source)
-      const end = pages[index + 1] ? top(pages[index + 1], source) : source.scrollHeight
-      const targetPages = Array.from(target.querySelectorAll<HTMLElement>('[data-page-id]'))
+      const pageTop = offsetTop(page, source)
+      let pageEnd = source.scrollHeight
+      if (pages[index + 1]) pageEnd = offsetTop(pages[index + 1], source)
+
+      const targetPages = pageElements(target)
       const targetIndex = targetPages.indexOf(targetPage)
-      const targetTop = top(targetPage, target)
-      const targetEnd = targetPages[targetIndex + 1] ? top(targetPages[targetIndex + 1], target) : target.scrollHeight
-      next = targetTop + Math.max(0, Math.min(1, (source.scrollTop - pageTop) / Math.max(1, end - pageTop))) * (targetEnd - targetTop)
+      const targetTop = offsetTop(targetPage, target)
+      let targetEnd = target.scrollHeight
+      if (targetPages[targetIndex + 1]) targetEnd = offsetTop(targetPages[targetIndex + 1], target)
+
+      // How far into the page we are, from 0 (top) to 1 (bottom).
+      const progress = Math.max(0, Math.min(1, (source.scrollTop - pageTop) / Math.max(1, pageEnd - pageTop)))
+      next = targetTop + progress * (targetEnd - targetTop)
       if (source.scrollTop >= sourceMax - 1) next = targetMax
       next = Math.min(targetMax, next)
     }
+
     if (Math.abs(target.scrollTop - next) < 1) return
     target.scrollTop = next
     mirroredScroll.current.set(target, target.scrollTop)
@@ -360,15 +529,25 @@ function ReviewModalContent({ open, review, documentName, isSaving, externalErro
     const next = { ...current, [side]: nextValue }
     pageTextsRef.current = { ...pageTextsRef.current, [pageId]: next }
     setPageTexts(pageTextsRef.current)
+    // Highlight the newly typed text and move the existing highlights.
     setManualHighlights((existing) => {
       const page = existing[pageId]
-      const sourceRanges = side === 'ocr' ? page.ocrRanges : page.llmRanges
+      let sourceRanges = page.llmRanges
+      if (side === 'ocr') sourceRanges = page.ocrRanges
       const nextSourceRanges = moveRanges(sourceRanges, edit.start, edit.end, edit.inserted.length)
       nextSourceRanges.push({ start: edit.start, end: edit.start + edit.inserted.length })
-      return { ...existing, [pageId]: side === 'ocr'
-        ? { ...page, ocr: next.ocr, llm: next.llm, ocrRanges: mergeRanges(nextSourceRanges), llmRanges: page.llmRanges }
-        : { ...page, ocr: next.ocr, llm: next.llm, ocrRanges: page.ocrRanges, llmRanges: mergeRanges(nextSourceRanges) } }
+
+      let updatedPage: ManualHighlight
+      if (side === 'ocr') {
+        updatedPage = { ...page, ocr: next.ocr, llm: next.llm, ocrRanges: mergeRanges(nextSourceRanges), llmRanges: page.llmRanges }
+      } else {
+        updatedPage = { ...page, ocr: next.ocr, llm: next.llm, ocrRanges: page.ocrRanges, llmRanges: mergeRanges(nextSourceRanges) }
+      }
+      return { ...existing, [pageId]: updatedPage }
     })
+
+    // Consecutive keystrokes in the same field are grouped into one log entry.
+    // The group remembers the text before the first keystroke.
     const groupKey = `${pageId}:${side}:${formulaIndex ?? 'text'}`
     if (auditGroup.current?.key !== groupKey) {
       auditGroup.current = { key: groupKey, source: sourceBefore, target: targetBefore, logIndex: editLogRef.current.length }
@@ -378,37 +557,55 @@ function ReviewModalContent({ open, review, documentName, isSaving, externalErro
     const context = wordChange(group.source, nextValue, auditEdit.start, auditEdit.end, auditEdit.start, auditEdit.start + auditEdit.inserted.length)
     const auditMirror = findSingleEdit(group.target, mirrorAfter)
     const priorLog = editLogRef.current.slice(0, group.logIndex)
-    editLogRef.current = group.source === nextValue && group.target === mirrorAfter ? priorLog : [...priorLog, {
-      actor: 'user',
-      actor_name: 'Người dùng trong phiên duyệt',
-      operation: operation(group.source.slice(auditEdit.start, auditEdit.end), auditEdit.inserted),
-      position_basis: 'Markdown trang tại thời điểm chỉnh sửa; offset UTF-16, bắt đầu từ 0; dòng/cột từ 1; điểm cuối không bao gồm',
-      before_position: position(group.source, context.start, context.end),
-      after_position: position(nextValue, context.afterStart, context.afterEnd),
-      mirrored_before_position: position(group.target, auditMirror.start, auditMirror.end),
-      mirrored_after_position: position(mirrorAfter, auditMirror.start, auditMirror.start + auditMirror.inserted.length),
-      context_before: group.source.slice(Math.max(0, auditEdit.start - 40), auditEdit.end + 40),
-      context_after: nextValue.slice(Math.max(0, auditEdit.start - 40), auditEdit.start + auditEdit.inserted.length + 40),
-      content_type: formulaIndex === undefined ? 'text' : 'formula',
-      page_id: pageId,
-      source_side: side,
-      timestamp: new Date().toISOString(),
-      before: context.before,
-      after: context.after,
-      mirrored_before: group.target.slice(auditMirror.start, auditMirror.end),
-      mirrored_after: auditMirror.inserted,
-    }]
+
+    // If the user typed the text back to how it was, drop the entry.
+    const backToOriginal = group.source === nextValue && group.target === mirrorAfter
+    if (backToOriginal) {
+      editLogRef.current = priorLog
+    } else {
+      const newEntry: ReviewEditLogEntry = {
+        actor: 'user',
+        actor_name: 'Người dùng trong phiên duyệt',
+        operation: operation(group.source.slice(auditEdit.start, auditEdit.end), auditEdit.inserted),
+        position_basis: 'Markdown trang tại thời điểm chỉnh sửa; offset UTF-16, bắt đầu từ 0; dòng/cột từ 1; điểm cuối không bao gồm',
+        before_position: position(group.source, context.start, context.end),
+        after_position: position(nextValue, context.afterStart, context.afterEnd),
+        mirrored_before_position: position(group.target, auditMirror.start, auditMirror.end),
+        mirrored_after_position: position(mirrorAfter, auditMirror.start, auditMirror.start + auditMirror.inserted.length),
+        context_before: group.source.slice(Math.max(0, auditEdit.start - 40), auditEdit.end + 40),
+        context_after: nextValue.slice(Math.max(0, auditEdit.start - 40), auditEdit.start + auditEdit.inserted.length + 40),
+        content_type: formulaIndex === undefined ? 'text' : 'formula',
+        page_id: pageId,
+        source_side: side,
+        timestamp: new Date().toISOString(),
+        before: context.before,
+        after: context.after,
+        mirrored_before: group.target.slice(auditMirror.start, auditMirror.end),
+        mirrored_after: auditMirror.inserted,
+      }
+      editLogRef.current = [...priorLog, newEntry]
+    }
     setEditLog(editLogRef.current)
     return true
   }, [])
 
+  // A formula editor reports here when it has unsaved changes.
   const onPending = useCallback((id: string, pending: boolean, commit?: () => boolean) => {
-    pendingCommit.current = pending ? commit ?? null : null
-    setPendingFormula(pending ? id : null)
+    if (pending) {
+      pendingCommit.current = commit ?? null
+      setPendingFormula(id)
+    } else {
+      pendingCommit.current = null
+      setPendingFormula(null)
+    }
   }, [])
   const editorScroll = useCallback((side: ReviewSource) => {
-    const source = side === 'ocr' ? leftColumn.current : rightColumn.current
-    const target = side === 'ocr' ? rightColumn.current : leftColumn.current
+    let source = rightColumn.current
+    let target = leftColumn.current
+    if (side === 'ocr') {
+      source = leftColumn.current
+      target = rightColumn.current
+    }
     if (source && target) syncScroll(source, target)
   }, [])
   function commitPendingFormula() {
@@ -424,14 +621,18 @@ function ReviewModalContent({ open, review, documentName, isSaving, externalErro
       setIsRefreshingPreview(true)
       setError(null)
       try {
-        const pages = Object.fromEntries(Object.entries(pageTextsRef.current).map(([pageId, value]) => [pageId, {
-          ocr_text: value.ocr,
-          llm_text: value.llm,
-        }]))
+        const pages: Record<string, { ocr_text: string; llm_text: string }> = {}
+        for (const [pageId, value] of Object.entries(pageTextsRef.current)) {
+          pages[pageId] = { ocr_text: value.ocr, llm_text: value.llm }
+        }
         setPreviewPages(await previewReview(review.review_id, pages))
         setEditing(false)
       } catch (previewError) {
-        setError(previewError instanceof Error ? previewError.message : 'Không tạo được bản xem trước Markdown.')
+        if (previewError instanceof Error) {
+          setError(previewError.message)
+        } else {
+          setError('Không tạo được bản xem trước Markdown.')
+        }
       } finally {
         setIsRefreshingPreview(false)
       }
@@ -454,11 +655,17 @@ function ReviewModalContent({ open, review, documentName, isSaving, externalErro
       setSaveNameError('Nhập tên lưu từ 1 đến 200 ký tự.')
       return
     }
-    const approvedPages = Object.fromEntries(
-      Object.entries(pageTextsRef.current).map(([pageId, value]) => [pageId, value.llm]),
-    )
-    onFinalize('llm', approvedPages, [...llmLog, ...editLogRef.current], labelCode, name)
+    // The final version is the LLM column, including the user's edits.
+    const approvedPages: Record<string, string> = {}
+    for (const [pageId, value] of Object.entries(pageTextsRef.current)) {
+      approvedPages[pageId] = value.llm
+    }
+    const fullLog = [...llmLog, ...editLogRef.current]
+    onFinalize('llm', approvedPages, fullLog, labelCode, name)
   }
+
+  // Newest user edits first, then the LLM changes.
+  const historyEntries = [...editLog].reverse().concat(llmLog)
 
   return (
     <div className="review-modal-backdrop" role="presentation" style={{ display: open ? 'flex' : 'none' }} aria-hidden={!open}>
@@ -482,8 +689,8 @@ function ReviewModalContent({ open, review, documentName, isSaving, externalErro
           {showLog && <div style={{ maxHeight: 220, overflow: 'auto' }}>
             {classificationChanged && <p><strong>Người dùng · Sửa phân loại toàn tài liệu:</strong> {review.metadata.label_name} ({review.metadata.label_code}) → {labels[labelCode]} ({labelCode}). Sẽ ghi log khi Save.</p>}
             <p>Dòng/cột tính từ 1; offset UTF-16 tính từ 0, điểm cuối không bao gồm. Vị trí thuộc bản văn tại thời điểm sửa.</p>
-            {[...editLog].reverse().concat(llmLog).map((entry, index) => <details key={index}>
-              <summary><strong>{entry.actor === 'llm' ? 'LLM' : 'Người dùng'}</strong> · {entry.page_id} · {entry.operation === 'insert' ? 'Thêm' : entry.operation === 'delete' ? 'Xóa' : 'Thay thế'} {entry.content_type === 'formula' ? 'công thức' : 'văn bản'} · dòng {entry.before_position?.start_line ?? '?'}, cột {entry.before_position?.start_column ?? '?'} · {entry.timestamp ? new Date(entry.timestamp).toLocaleString('vi-VN') : 'LLM xử lý trước phiên duyệt (không có thời gian chi tiết)'}</summary>
+            {historyEntries.map((entry, index) => <details key={index}>
+              <summary><strong>{entry.actor === 'llm' ? 'LLM' : 'Người dùng'}</strong> · {entry.page_id} · {operationLabel(entry.operation)} {entry.content_type === 'formula' ? 'công thức' : 'văn bản'} · dòng {entry.before_position?.start_line ?? '?'}, cột {entry.before_position?.start_column ?? '?'} · {entryTime(entry)}</summary>
               <div>Người/model: {entry.actor_name} · Bên thao tác: {entry.source_side.toUpperCase()}</div>
               <div>Cơ sở vị trí: {entry.position_basis}</div>
               <div>Trước: {describePosition(entry.before_position)}</div><pre>{entry.before || '(trống)'}</pre>

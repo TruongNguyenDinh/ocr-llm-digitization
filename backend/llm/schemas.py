@@ -123,7 +123,9 @@ def _escape_raw_control_chars_in_strings(content: str) -> str:
             output.append(character)
             if character == '"':
                 in_string = True
-    return "".join(output) if changed else content
+    if changed:
+        return "".join(output)
+    return content
 
 
 def parse_corrected_text(content: str) -> str:

@@ -44,7 +44,10 @@ class OCRJobStore:
     def get(self, job_id: str) -> OCRJob | None:
         with self._lock:
             job = self._jobs.get(job_id)
-            return OCRJob(**job.as_response()) if job is not None else None
+            if job is None:
+                return None
+            # Return a copy so callers cannot change the stored job by accident.
+            return OCRJob(**job.as_response())
 
     def update(self, job_id: str, **changes: Any) -> None:
         with self._lock:
@@ -81,6 +84,7 @@ class OCRJobStore:
             if job is None or job.status in TERMINAL_STATUSES:
                 return
             job.diagnostics.append(line)
+            # Keep only the last `limit` lines.
             del job.diagnostics[:-limit]
 
 

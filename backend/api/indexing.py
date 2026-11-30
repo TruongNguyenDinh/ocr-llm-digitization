@@ -61,7 +61,10 @@ def _run_backfill(job_id: str, rebuild: bool = False) -> None:
     try:
         result = _get_service().backfill_documents(rebuild=rebuild)
         with _lock:
-            _jobs[job_id] = "failed" if result["failed"] else "completed"
+            if result["failed"]:
+                _jobs[job_id] = "failed"
+            else:
+                _jobs[job_id] = "completed"
     except Exception:
         logger.exception("Document indexing backfill failed")
         with _lock:
@@ -74,9 +77,10 @@ def schedule_document_index(document_id: str) -> None:
 
 def _schedule_backfill(rebuild: bool = False) -> str:
     with _lock:
-        active = next((job for job, future in _futures.items() if not future.done()), None)
-        if active:
-            return active
+        # Only one backfill runs at a time: reuse a job that is still running.
+        for existing_job_id, future in _futures.items():
+            if not future.done():
+                return existing_job_id
         job_id = uuid4().hex
         _jobs[job_id] = "queued"
         _futures[job_id] = _executor.submit(_run_backfill, job_id, rebuild)

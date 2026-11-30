@@ -1,71 +1,202 @@
-# OCR LLM Digitization
+# OCR LLM Digitization (VănThư)
 
-## Chạy ứng dụng local
+Công cụ số hóa tài liệu (chủ yếu tiếng Việt) chạy hoàn toàn trên máy cá nhân:
 
-Backend dùng FastAPI để nhận file và chạy PaddleOCR-VL. OCR chấp nhận PDF và các ảnh JPG, JPEG, PNG, BMP, TIFF, WEBP; mỗi lần chỉ chạy một tài liệu để tránh nhiều tác vụ tranh GPU. Kết quả theo từng trang được ghi vào `data/raw/{document_name}/`.
+1. **OCR** – PaddleOCR-VL nhận dạng từng trang PDF/ảnh thành Markdown, JSON và văn bản thuần.
+2. **Hiệu đính bằng LLM** – model `qwen3:8b` chạy qua Ollama đề xuất sửa lỗi chính tả/dấu do OCR và trích xuất thông tin (phân loại, nơi gửi, nơi nhận, ngày).
+3. **Duyệt cuối** – người dùng so sánh bản gốc với bản đã sửa, chỉnh tay nếu cần rồi bấm **Save**.
+4. **Thư viện** – tài liệu đã duyệt được lưu lại, tìm kiếm theo từ khóa, hoặc hỏi bằng AI với `@AI: câu hỏi`.
 
-### 1. Cài dependencies backend
+Chỉ nội dung người dùng đã duyệt mới được lưu vào `storage/`. Kết quả OCR thô và đề xuất của LLM được giữ riêng.
 
-Từ thư mục gốc repo trong Ubuntu/WSL:
+---
+
+## 1. Yêu cầu hệ thống
+
+| Thành phần | Phiên bản / ghi chú |
+|---|---|
+| Hệ điều hành | Ubuntu 22.04 (hoặc WSL2 Ubuntu trên Windows) |
+| GPU | NVIDIA có CUDA – PaddleOCR-VL chạy trên `gpu:0`. Khuyến nghị ≥ 8 GB VRAM |
+| Python | 3.10 trở lên |
+| Node.js | 20.19+ hoặc 22.12+ (yêu cầu của Vite) |
+| Ollama | Bản mới nhất, chạy tại `http://localhost:11434` |
+| Dung lượng | ~15 GB cho model OCR, `qwen3:8b` và `embeddinggemma` |
+
+Trên WSL, cài driver NVIDIA cho Windows là đủ; kiểm tra bằng lệnh `nvidia-smi` bên trong Ubuntu.
+
+---
+
+## 2. Cài đặt
+
+### 2.1. Lấy mã nguồn
 
 ```bash
+git clone git@github.com:TruongNguyenDinh/ocr-llm-digitization.git
+cd ocr-llm-digitization
+```
+
+### 2.2. Backend (Python)
+
+```bash
+python3 -m venv .venv
 source .venv/bin/activate
+python -m pip install --upgrade pip
+```
+
+**Cài PaddlePaddle trước**, chọn đúng bản theo CUDA của máy tại
+<https://www.paddlepaddle.org.cn/en/install/quick>. Ví dụ với CUDA 12.6:
+
+```bash
+python -m pip install paddlepaddle-gpu==3.2.1 -i https://www.paddlepaddle.org.cn/packages/stable/cu126/
+```
+
+Sau đó cài các thư viện còn lại:
+
+```bash
 python -m pip install -r requirements.txt
 ```
 
-### 2. Khởi động API
+Model PaddleOCR-VL được tải tự động trong lần OCR đầu tiên.
+
+### 2.3. Ollama và các model AI
+
+Cài Ollama theo hướng dẫn tại <https://ollama.com/download>, rồi tải hai model:
 
 ```bash
-uvicorn backend.api.app:app --host 0.0.0.0 --port 8000
+ollama pull qwen3:8b          # hiệu đính OCR, phân loại, trả lời câu hỏi
+ollama pull embeddinggemma    # tạo vector cho tìm kiếm AI
 ```
 
-API nhận upload tại `POST /api/ocr/jobs`, trả trạng thái job tại `GET /api/ocr/jobs/{job_id}` và phục vụ ảnh đính kèm trong Markdown tại `/api/ocr/documents/{document_name}/{asset_path}`. Trạng thái job lưu trong bộ nhớ; khi khởi động lại API, các job đang chạy và trạng thái cũ không được khôi phục. Các file OCR đã ghi trong `data/raw/` vẫn còn.
+Giữ Ollama luôn chạy (`ollama serve`) trong suốt quá trình sử dụng.
 
-### 3. Khởi động frontend
-
-Trong terminal khác:
+### 2.4. Frontend (React + Vite)
 
 ```bash
 cd frontend
 cp .env.example .env
 npm install
+cd ..
+```
+
+Để `VITE_API_BASE_URL` **trống** trong `frontend/.env` để dùng proxy của Vite (chuyển `/api` tới `http://127.0.0.1:8000`). Chỉ đặt giá trị như `http://localhost:8000` khi muốn gọi thẳng backend.
+
+---
+
+## 3. Chạy ứng dụng
+
+Mở **hai terminal** tại thư mục gốc của repo.
+
+**Terminal 1 – backend API:**
+
+```bash
+source .venv/bin/activate
+uvicorn backend.api.app:app --host 0.0.0.0 --port 8000
+```
+
+**Terminal 2 – giao diện web:**
+
+```bash
+cd frontend
 npm run dev -- --host 0.0.0.0
 ```
 
-Mở URL Vite được in ra trong terminal. Để dùng Vite proxy, để `VITE_API_BASE_URL` trống trong `.env`; proxy chuyển `/api` tới `http://127.0.0.1:8000`. Nếu gọi API trực tiếp, đặt biến này thành địa chỉ backend, ví dụ `http://localhost:8000`.
+Mở địa chỉ Vite in ra (thường là <http://localhost:5173>).
 
-### Hiệu đính và duyệt cuối trên web
+> Chỉ chạy **một** tiến trình backend tại một thời điểm, vì chỉ mục vector Qdrant cục bộ (`storage/vector_index/`) không cho phép hai tiến trình cùng mở.
 
-Sau khi OCR hoàn tất, chọn **Qwen3:8B** trong mục Hiệu đính OCR. Qwen được chọn mặc định và gọi Ollama cục bộ với model `qwen3:8b` tại `http://localhost:11434`, không cần API key.
+### Cách sử dụng
 
-Đặt các biến môi trường trong terminal/backend process trước khi khởi động API:
+1. **Upload** – chọn tệp PDF hoặc ảnh (JPG, JPEG, PNG, BMP, TIFF, WEBP; tối đa 100 MB). Mỗi lần OCR một tài liệu. Có thể bấm **Dừng OCR** để hủy.
+2. **Hiệu đính OCR** – khi OCR xong, bấm **So sánh và sửa**. Qwen3:8B đề xuất chỉnh sửa.
+3. **Duyệt cuối** – cửa sổ đối chiếu hiển thị trang gốc bên trái và bản đã sửa bên phải, cuộn đồng bộ, highlight phần LLM sửa. Bấm **Edit** để sửa tay (kể cả công thức LaTeX), **Xem trước** để xem lại, chọn phân loại rồi bấm **Save** và đặt tên lưu. **Cancel** đóng cửa sổ nhưng vẫn giữ bản nháp.
+4. **Library / Dashboard** – tìm tài liệu theo tên hoặc nội dung, mở để xem bản số hóa, bản gốc, tải về gói ZIP, hoặc chat về tài liệu.
+5. **Tìm kiếm AI** – gõ `@AI: câu hỏi` trong ô tìm kiếm hoặc khung chat để tìm trong toàn thư viện.
 
-```bash
-export OLLAMA_BASE_URL="http://localhost:11434"
-export OLLAMA_MODEL="qwen3:8b"
-export OLLAMA_EMBEDDING_MODEL="embeddinggemma"
-# Kích thước vector của model embeddinggemma là 768; chỉ đổi khi model yêu cầu kích thước khác.
-# export OLLAMA_EMBEDDING_DIMENSIONS="768"
-# Ngưỡng tương đồng vector (mặc định 0.35).
-# export OLLAMA_VECTOR_SCORE_THRESHOLD="0.35"
-# Tùy chọn: mặc định không giới hạn; đặt số giây để bật giới hạn chờ Ollama.
-# export OLLAMA_TIMEOUT_SECONDS="600"
-export DIGITIZATION_USER_ID="local_user"
-```
-
-Bản web hiện chưa có đăng nhập, vì vậy `DIGITIZATION_USER_ID` mặc định là `local_user`.
-
-### Tìm kiếm toàn thư viện bằng AI
-
-Tìm kiếm từ khóa thông thường vẫn tra tên và nội dung tài liệu đã lưu. Nhập `@AI: câu hỏi` trong ô tìm kiếm Dashboard hoặc khung chat để Ollama trích xuất từ khóa, tạo embedding, tìm các đoạn liên quan và trả lời dựa trên tài liệu đã duyệt. Chọn một kết quả trong chat để mở tài liệu tại đúng trang. Kết quả được phân trang và có thể duyệt tiếp.
-
-Cài model embedding một lần và giữ Ollama chạy khi dùng tìm kiếm AI:
+### Chạy bằng dòng lệnh (không cần web)
 
 ```bash
-ollama pull qwen3:8b
-ollama pull embeddinggemma
+python -m backend.run_ocr path/to/document.pdf           # chỉ OCR
+python -m backend.run_digitization path/to/document.pdf  # OCR + LLM, tạo review.json (không lưu cuối)
 ```
 
-Chỉ mục vector Qdrant local được lưu trong `storage/vector_index/`; SQLite và các tệp Markdown đã duyệt vẫn là dữ liệu chuẩn. Tài liệu được đưa vào chỉ mục sau khi lưu thành công. Khi API khởi động, hệ thống tự lập chỉ mục bù cho tài liệu cũ hoặc các lần trước bị lỗi. API trạng thái là `GET /api/library/index-status`; để thử lập chỉ mục lại các tài liệu còn pending/failed, gọi `POST /api/library/reindex`. Nếu thay model embedding hoặc kích thước vector, đặt `OLLAMA_EMBEDDING_MODEL` và `OLLAMA_EMBEDDING_DIMENSIONS` trước, rồi gọi `POST /api/library/reindex?rebuild=true`; thao tác này xóa và dựng lại toàn bộ chỉ mục từ tài liệu đã lưu. Theo dõi tiến độ qua `GET /api/library/index-status`. Chỉ chạy một tiến trình backend trên cùng thư mục dữ liệu Qdrant local tại một thời điểm.
+---
 
-Khi hiệu đính xong, cửa sổ duyệt cuối hiển thị OCR và LLM cạnh nhau, cuộn đồng bộ và highlight các sửa của model. Nút **Edit** cho phép sửa văn bản; thay đổi được đồng bộ sang đoạn tương ứng ở cột kia và ghi vào audit log. Cú pháp Markdown, bảng, tiêu đề, công thức, thứ tự khối và hình ảnh được giữ theo đầu ra OCR. **Save with OCR output** hoặc **Save with LLM output** lập tức lưu bản chọn vào `storage/digitization/` cùng bản gốc PDF và `edit_log.json`. **Cancel** đóng cửa sổ, giữ review ở trạng thái chờ để mở lại sau.
+## 4. Biến môi trường (tùy chọn)
+
+Đặt trước khi khởi động backend, ví dụ `export OLLAMA_MODEL="qwen3:8b"`.
+
+| Biến | Mặc định | Ý nghĩa |
+|---|---|---|
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Địa chỉ Ollama |
+| `OLLAMA_MODEL` | `qwen3:8b` | Model hiệu đính và trả lời |
+| `OLLAMA_TIMEOUT_SECONDS` | không giới hạn | Số giây tối đa chờ Ollama (`0` = không giới hạn) |
+| `OLLAMA_EMBEDDING_MODEL` | `embeddinggemma` | Model tạo embedding |
+| `OLLAMA_EMBEDDING_DIMENSIONS` | `768` | Kích thước vector của model embedding |
+| `OLLAMA_VECTOR_SCORE_THRESHOLD` | `0.35` | Ngưỡng tương đồng tối thiểu khi tìm kiếm AI |
+| `DIGITIZATION_USER_ID` | `local_user` | Tên người dùng ghi vào tài liệu (chưa có đăng nhập) |
+| `FRONTEND_ORIGINS` | – | Thêm origin cho CORS, cách nhau bằng dấu phẩy |
+
+Nếu đổi model embedding hoặc kích thước vector, dựng lại chỉ mục:
+
+```bash
+curl -X POST "http://localhost:8000/api/library/reindex?rebuild=true"
+curl http://localhost:8000/api/library/index-status   # theo dõi tiến độ
+```
+
+---
+
+## 5. Dữ liệu được lưu ở đâu
+
+| Thư mục | Nội dung |
+|---|---|
+| `data/raw/{tên_tài_liệu}/` | Kết quả OCR thô: `page_001.md/.json/.txt`, … và `review.json` (bản nháp chờ duyệt) |
+| `storage/digitization/{nhãn}/{user}_{số}/` | Các trang đã duyệt và `edit_log.json` |
+| `storage/origin/{nhãn}/` | Bản gốc dưới dạng PDF |
+| `storage/metadata.sqlite3` | Thông tin tài liệu (SQLite) |
+| `storage/vector_index/` | Chỉ mục vector Qdrant (có thể dựng lại bất cứ lúc nào) |
+
+Các thư mục này nằm trong `.gitignore` và không được đưa lên Git.
+
+---
+
+## 6. Kiểm thử
+
+```bash
+# Backend
+source .venv/bin/activate
+python -m unittest discover -s tests
+
+# Frontend
+cd frontend
+npm run build
+npm run lint
+for t in tests/*.mjs; do node "$t"; done
+```
+
+---
+
+## 7. Cấu trúc mã nguồn
+
+```
+backend/
+  api/          # FastAPI: OCR job, review, finalize, library, tìm kiếm AI
+  ocr_vl/       # PaddleOCR-VL: pipeline, worker chạy trong tiến trình riêng
+  llm/          # Ollama client, hiệu đính, bộ lọc an toàn, chat, tìm kiếm, chỉ mục vector
+  storage/      # Lưu tài liệu đã duyệt (file + SQLite)
+frontend/src/
+  pages/        # Dashboard, Upload, Library
+  components/   # Cửa sổ duyệt, trình xem tài liệu, chat, …
+  services/     # Gọi API và các hàm xử lý văn bản
+tests/          # Kiểm thử Python (unittest)
+docs/superpowers/  # Thiết kế và kế hoạch triển khai các tính năng
+```
+
+---
+
+## 8. Xử lý sự cố
+
+- **`PaddleOCR-VL is unavailable`** – chưa cài `paddlepaddle-gpu` đúng phiên bản CUDA (bước 2.2).
+- **`Ollama model 'qwen3:8b' is not installed`** – chạy `ollama pull qwen3:8b` và kiểm tra Ollama đang chạy.
+- **OCR chạy rất lâu ở một trang** – xem mục *Chi tiết kỹ thuật* trong thẻ Upload; trang có con dấu/chữ ký mờ có thể chậm. Bấm **Dừng OCR** nếu cần.
+- **Frontend báo lỗi kết nối** – kiểm tra backend đang chạy ở cổng 8000 và `VITE_API_BASE_URL` để trống.
+- **Lỗi khóa thư mục Qdrant** – đang có hai tiến trình backend; tắt bớt một tiến trình.

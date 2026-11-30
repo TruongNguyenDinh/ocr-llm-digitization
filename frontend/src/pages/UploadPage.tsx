@@ -6,6 +6,17 @@ import { UploadControl, type UploadStatus } from '../components/UploadControl'
 import { createReview, finalizeReview as finalizeReviewRequest, type LlmProvider, type ReviewDraft, type ReviewEditLogEntry, type ReviewSource } from '../services/llmApi'
 import { cancelOcrJob, createOcrJob, getOcrJob, type OcrPage } from '../services/ocrApi'
 
+/** The message of an Error, or `fallback` for anything else that was thrown. */
+function errorMessage(error: unknown, fallback: string): string {
+  if (error instanceof Error) return error.message
+  return fallback
+}
+
+/** True while the OCR job is still waiting or running. */
+function isJobActive(status: UploadStatus): boolean {
+  return status === 'queued' || status === 'running'
+}
+
 export function UploadPage() {
   const [status, setStatus] = useState<UploadStatus>('idle')
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
@@ -54,15 +65,17 @@ export function UploadPage() {
     } catch (cancelError) {
       stoppedJobsRef.current.delete(activeJobId)
       if (!keepalive) {
-        setError(cancelError instanceof Error
-          ? `Không gửi được yêu cầu dừng OCR: ${cancelError.message}`
-          : 'Không gửi được yêu cầu dừng OCR.')
+        if (cancelError instanceof Error) {
+          setError(`Không gửi được yêu cầu dừng OCR: ${cancelError.message}`)
+        } else {
+          setError('Không gửi được yêu cầu dừng OCR.')
+        }
       }
     }
   }
 
   async function handleCancel() {
-    if (!jobId || (status !== 'queued' && status !== 'running')) return
+    if (!jobId || !isJobActive(status)) return
     setIsCancelling(true)
     await requestCancellation(jobId)
     setIsCancelling(false)
@@ -94,7 +107,7 @@ export function UploadPage() {
       setStatus('queued')
     } catch (uploadError) {
       setStatus('failed')
-      setError(uploadError instanceof Error ? uploadError.message : 'Không thể tải tài liệu lên.')
+      setError(errorMessage(uploadError, 'Không thể tải tài liệu lên.'))
     }
   }
 
@@ -111,9 +124,7 @@ export function UploadPage() {
       setReview(draft)
       setReviewOpen(true)
     } catch (reviewRequestError) {
-      setReviewError(reviewRequestError instanceof Error
-        ? reviewRequestError.message
-        : 'Không thể tạo bản hiệu đính.')
+      setReviewError(errorMessage(reviewRequestError, 'Không thể tạo bản hiệu đính.'))
     } finally {
       setIsPreparingReview(false)
     }
@@ -135,14 +146,13 @@ export function UploadPage() {
       setReviewOpen(false)
       setReview(null)
     } catch (finalizeError) {
-      setReviewError(finalizeError instanceof Error
-        ? finalizeError.message
-        : 'Không thể lưu tài liệu cuối.')
+      setReviewError(errorMessage(finalizeError, 'Không thể lưu tài liệu cuối.'))
     } finally {
       setIsFinalizingReview(false)
     }
   }
 
+  // Ask the API for the job status every second until the job has finished.
   useEffect(() => {
     if (!jobId) return
     const activeJobId = jobId
@@ -154,16 +164,17 @@ export function UploadPage() {
         const job = await getOcrJob(activeJobId)
         if (cancelled || stoppedJobsRef.current.has(activeJobId)) return
         applyJob(job)
-        if (job.status === 'queued' || job.status === 'running') {
+        if (isJobActive(job.status)) {
           timer = window.setTimeout(pollJob, 1000)
         }
       } catch (pollError) {
         if (cancelled || stoppedJobsRef.current.has(activeJobId)) return
-        setError(
-          pollError instanceof Error
-            ? `Mất kết nối tạm thời khi lấy trạng thái OCR: ${pollError.message}`
-            : 'Mất kết nối tạm thời khi lấy trạng thái OCR.',
-        )
+        if (pollError instanceof Error) {
+          setError(`Mất kết nối tạm thời khi lấy trạng thái OCR: ${pollError.message}`)
+        } else {
+          setError('Mất kết nối tạm thời khi lấy trạng thái OCR.')
+        }
+        // Try again a bit later.
         timer = window.setTimeout(pollJob, 3000)
       }
     }
@@ -175,18 +186,19 @@ export function UploadPage() {
     }
   }, [jobId])
 
+  // Stop the OCR job when the user leaves the page or starts a new upload.
   useEffect(() => {
     if (!jobId) return
     const activeJobId = jobId
     function handlePageHide() {
-      if (statusRef.current === 'queued' || statusRef.current === 'running') {
+      if (isJobActive(statusRef.current)) {
         void requestCancellation(activeJobId, true)
       }
     }
     window.addEventListener('pagehide', handlePageHide)
     return () => {
       window.removeEventListener('pagehide', handlePageHide)
-      if (statusRef.current === 'queued' || statusRef.current === 'running') {
+      if (isJobActive(statusRef.current)) {
         void requestCancellation(activeJobId, true)
       }
     }
@@ -212,7 +224,9 @@ export function UploadPage() {
       {review && <ReviewModal key={review.review_id} open={reviewOpen} review={review}
         documentName={review.document_name} isSaving={isFinalizingReview} externalError={reviewError}
         onCancel={() => setReviewOpen(false)}
-        onFinalize={(source, approvedPages, editLog, labelCode, displayName) => void handleFinalizeReview(source, approvedPages, editLog, labelCode, displayName)} />}
+        onFinalize={(source, approvedPages, editLog, labelCode, displayName) => {
+          void handleFinalizeReview(source, approvedPages, editLog, labelCode, displayName)
+        }} />}
     </main>
   )
 }
