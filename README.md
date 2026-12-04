@@ -44,16 +44,28 @@ python -m pip install --upgrade pip
 ```
 
 **Cài PaddlePaddle trước**, chọn đúng bản theo CUDA của máy tại
-<https://www.paddlepaddle.org.cn/en/install/quick>. Ví dụ với CUDA 12.6:
+<https://www.paddlepaddle.org.cn/en/install/quick>. Bản đang dùng cho dự án (CUDA 12.9, bắt buộc với GPU RTX 50xx):
 
 ```bash
-python -m pip install paddlepaddle-gpu==3.2.1 -i https://www.paddlepaddle.org.cn/packages/stable/cu126/
+python -m pip install paddlepaddle-gpu==3.2.1 -i https://www.paddlepaddle.org.cn/packages/stable/cu129/
+```
+
+Với GPU đời cũ hơn có thể dùng bản CUDA 12.6 (thay `cu129` bằng `cu126`). Kiểm tra Paddle nhận GPU:
+
+```bash
+python -c "import paddle; paddle.utils.run_check()"
 ```
 
 Sau đó cài các thư viện còn lại:
 
 ```bash
 python -m pip install -r requirements.txt
+```
+
+Để cài đúng các phiên bản đã kiểm thử của dự án (khuyến nghị), dùng tệp khóa phiên bản thay cho hai lệnh trên:
+
+```bash
+python -m pip install -r requirements-lock.txt --extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cu129/
 ```
 
 Model PaddleOCR-VL được tải tự động trong lần OCR đầu tiên.
@@ -188,7 +200,9 @@ frontend/src/
   components/   # Cửa sổ duyệt, trình xem tài liệu, chat, …
   services/     # Gọi API và các hàm xử lý văn bản
 tests/          # Kiểm thử Python (unittest)
-docs/superpowers/  # Thiết kế và kế hoạch triển khai các tính năng
+docs/           # Báo cáo dự án (Nhom12_Robot&AI_K63_UTC_v3 .docx/.pdf)
+requirements.txt       # Thư viện Python cần cài
+requirements-lock.txt  # Phiên bản cụ thể đã kiểm thử
 ```
 
 ---
